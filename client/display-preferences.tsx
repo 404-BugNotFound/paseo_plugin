@@ -1,7 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
 import { Pressable, Text, View } from "react-native";
 import {
-  usePaseo,
   useProject,
   useProjects,
   type PluginSidebarViewProps,
@@ -9,6 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { UiPreferences } from "../shared/preferences";
+import { useWorkspaceLabelCatalog } from "./workspace-labels";
 
 type SidebarTheme = PluginSidebarViewProps["theme"];
 
@@ -158,15 +157,9 @@ export function DisplayPreferencesPanel({
   onChange: (patch: Partial<UiPreferences>) => void;
   onClose: () => void;
 }) {
-  const paseo = usePaseo();
   const projects = useProjects({ orderBy: "displayName" });
-  const labelsQuery = useQuery({
-    queryKey: ["enhanced-search", "workspace-labels"],
-    queryFn: () => paseo.workspaces.labels.list(),
-    staleTime: 30_000,
-    retry: false,
-  });
-  const labels = labelsQuery.data?.labels ?? [];
+  const labelsQuery = useWorkspaceLabelCatalog();
+  const labels = labelsQuery.data ?? [];
   const filtersActive =
     preferences.projectFilters.length > 0 ||
     preferences.labelFilters.length > 0 ||

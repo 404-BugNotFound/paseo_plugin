@@ -21,7 +21,6 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
 import { revealInFileManagerRpc } from "../shared/contracts";
 import { makeWorkspaceRef } from "./refs";
 import {
@@ -31,6 +30,7 @@ import {
   subscribeEscapeKey,
   viewportSpaceBelow,
 } from "./web";
+import { useWorkspaceLabelCatalog } from "./workspace-labels";
 import {
   WorkspaceSelectionProvider,
   useWorkspaceSelection,
@@ -511,13 +511,9 @@ function WorkspaceRow({
   const [busy, setBusy] = useState(false);
   const rowRef = useRef<View>(null);
   const renameActiveRef = useRef(false);
-  const labelsQuery = useQuery({
-    queryKey: ["enhanced-search", "workspace-labels"],
-    enabled: workspace !== null && menuOpen && menuView === "labels",
-    queryFn: async () => (await paseo.workspaces.labels.list({})).labels,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const labelsQuery = useWorkspaceLabelCatalog(
+    workspace !== null && menuOpen && menuView === "labels",
+  );
   useEffect(() => {
     if (!menuOpen) return;
     setOpenMenuKey(reference.key);
@@ -1272,19 +1268,112 @@ function SectionHeader({
   );
 }
 
-function ChatGroup({
+/**
+ * Workspaces that finished a turn while the user was not looking at them (Paseo's "attention"
+ * indicator), kept in the 已完成 section until the user views them and switches to another
+ * workspace. Reading a workspace clears Paseo's attention flag right away, so membership is
+ * tracked here instead of read straight from the indicator: a finished workspace stays in the
+ * section while it is the active one and leaves once the active workspace moves on, when it
+ * starts running again or fails, or when it is marked read elsewhere.
+ *
+ * The map value is the order in which entries joined the section (larger = newer), so rows keep
+ * their place while the active workspace's timestamps change.
+ */
+function useCompletedUnviewed(activeKey: string | null): ReadonlyMap<string, number> {
+  const indicatorGroups = useWorkspaces({
+    where: (item) => item.indicator === "attention" || item.indicator === "done",
+    orderBy: (a, b) => timestamp(a.statusEnteredAt) - timestamp(b.statusEnteredAt),
+    groupBy: (item) => item.indicator,
+  });
+  const [entries, setEntries] = useState<ReadonlyMap<string, number>>(() => new Map());
+  useEffect(() => {
+    const observedAt = Date.now();
+    setEntries((previous) => {
+      let changed = false;
+      let fresh = 0;
+      const next = new Map<string, number>();
+      for (const group of indicatorGroups) {
+        for (const reference of group.items) {
+          const active = reference.key === activeKey;
+          const keep =
+            group.key === "attention"
+              ? !active || previous.has(reference.key)
+              : active && previous.has(reference.key);
+          if (!keep) continue;
+          const existing = previous.get(reference.key);
+          if (existing !== undefined) {
+            next.set(reference.key, existing);
+          } else {
+            fresh += 1;
+            next.set(reference.key, observedAt + fresh / 1000);
+            changed = true;
+          }
+        }
+      }
+      if (!changed && next.size !== previous.size) changed = true;
+      if (!changed) {
+        for (const key of next.keys()) {
+          if (!previous.has(key)) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      return changed ? next : previous;
+    });
+  }, [indicatorGroups, activeKey]);
+  return entries;
+}
+
+function CompletedSection({
   view,
   metrics,
   preferences,
+  completed,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
+  completed: ReadonlyMap<string, number>;
+}) {
+  const workspaces = useWorkspaces({
+    where: (item) => completed.has(item.ref.key) && matchesPreferences(item, preferences),
+    orderBy: (a, b) =>
+      (completed.get(b.ref.key) ?? 0) - (completed.get(a.ref.key) ?? 0) ||
+      a.ref.key.localeCompare(b.ref.key),
+  });
+  const { openKey } = useRowMenuLayer();
+  if (workspaces.length === 0) return null;
+  const raised = openKey !== null && workspaces.some((reference) => reference.key === openKey);
+  return (
+    <GroupBlock
+      title="已完成"
+      raised={raised}
+      theme={view.theme}
+      metrics={metrics}
+      icon={<Icon name="CircleCheck" size={16} color={view.theme.colors.foregroundMuted} />}
+    >
+      <GroupRows items={workspaces} view={view} metrics={metrics} />
+    </GroupBlock>
+  );
+}
+
+function ChatGroup({
+  view,
+  metrics,
+  preferences,
+  completed,
+}: {
+  view: PluginSidebarViewProps;
+  metrics: SidebarMetrics;
+  preferences: UiPreferences;
+  completed: ReadonlyMap<string, number>;
 }) {
   const workspaces = useWorkspaces({
     where: (item) =>
       item.pinnedAt === null &&
       item.project === null &&
+      !completed.has(item.ref.key) &&
       matchesPreferences(item, preferences),
     orderBy: compareWorkspaces(preferences.sort),
   });
@@ -1317,10 +1406,12 @@ function ProjectGroups({
   view,
   metrics,
   preferences,
+  completed,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
+  completed: ReadonlyMap<string, number>;
 }) {
   const projectRefs = useProjects({ orderBy: "displayName" });
   const projectByKey = new Map(projectRefs.map((reference) => [reference.key, reference]));
@@ -1328,7 +1419,10 @@ function ProjectGroups({
   // (recent prompt, status, ...) also decides which project comes first.
   const groups = useWorkspaces({
     where: (item) =>
-      item.pinnedAt === null && item.project !== null && matchesPreferences(item, preferences),
+      item.pinnedAt === null &&
+      item.project !== null &&
+      !completed.has(item.ref.key) &&
+      matchesPreferences(item, preferences),
     orderBy: compareWorkspaces(preferences.sort),
     groupBy: (item) =>
       item.project
@@ -1386,13 +1480,18 @@ function PinnedSection({
   view,
   metrics,
   preferences,
+  completed,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
+  completed: ReadonlyMap<string, number>;
 }) {
   const pinned = useWorkspaces({
-    where: (item) => item.pinnedAt !== null && matchesPreferences(item, preferences),
+    where: (item) =>
+      item.pinnedAt !== null &&
+      !completed.has(item.ref.key) &&
+      matchesPreferences(item, preferences),
     orderBy: (a, b) => timestamp(b.pinnedAt) - timestamp(a.pinnedAt),
   });
   if (pinned.length === 0) return null;
@@ -1542,6 +1641,7 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
   const preferences = settings.status === "ready" ? settings.values : defaultUiPreferences;
   const metrics = sidebarMetrics(view.theme);
   const selection = useWorkspaceSelection();
+  const completed = useCompletedUnviewed(view.active.workspace?.key ?? null);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   useEffect(() => {
     if (!selection.state.active) return;
@@ -1557,9 +1657,30 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
         >
           {preferences.grouping === "project" ? (
             <>
-              <ChatGroup view={view} metrics={metrics} preferences={preferences} />
-              <PinnedSection view={view} metrics={metrics} preferences={preferences} />
-              <ProjectGroups view={view} metrics={metrics} preferences={preferences} />
+              <ChatGroup
+                view={view}
+                metrics={metrics}
+                preferences={preferences}
+                completed={completed}
+              />
+              <CompletedSection
+                view={view}
+                metrics={metrics}
+                preferences={preferences}
+                completed={completed}
+              />
+              <PinnedSection
+                view={view}
+                metrics={metrics}
+                preferences={preferences}
+                completed={completed}
+              />
+              <ProjectGroups
+                view={view}
+                metrics={metrics}
+                preferences={preferences}
+                completed={completed}
+              />
             </>
           ) : null}
           {preferences.grouping === "status" ? (
