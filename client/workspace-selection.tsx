@@ -3,87 +3,67 @@ import {
   useCallback,
   useContext,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { usePaseo, type WorkspaceRef } from "@getpaseo/plugin/client";
+import type { WorkspaceRef } from "@getpaseo/plugin/client";
+
+export interface WorkspaceSelectionEntry {
+  readonly reference: WorkspaceRef;
+  readonly name: string;
+}
 
 export interface WorkspaceSelectionState {
   readonly active: boolean;
-  readonly selected: ReadonlyMap<string, WorkspaceRef>;
-  readonly archiving: boolean;
+  readonly selected: ReadonlyMap<string, WorkspaceSelectionEntry>;
 }
 
 export interface WorkspaceSelectionApi {
   readonly state: WorkspaceSelectionState;
-  enter(reference: WorkspaceRef): void;
-  toggle(reference: WorkspaceRef): void;
+  enter(reference: WorkspaceRef, name: string): void;
+  toggle(reference: WorkspaceRef, name: string): void;
   exit(): void;
-  archiveSelected(): void;
 }
 
 const WorkspaceSelectionContext = createContext<WorkspaceSelectionApi | null>(null);
 
 /** Multi-select mode for the sidebar list, mirroring Paseo's "选择" workspace action. */
 export function WorkspaceSelectionProvider({ children }: { children: ReactNode }) {
-  const paseo = usePaseo();
   const [active, setActive] = useState(false);
-  const [selected, setSelected] = useState<ReadonlyMap<string, WorkspaceRef>>(() => new Map());
-  const [archiving, setArchiving] = useState(false);
-  const archivingRef = useRef(false);
+  const [selected, setSelected] = useState<ReadonlyMap<string, WorkspaceSelectionEntry>>(
+    () => new Map(),
+  );
 
-  const enter = useCallback((reference: WorkspaceRef) => {
-    setSelected(new Map([[reference.key, reference]]));
+  const enter = useCallback((reference: WorkspaceRef, name: string) => {
+    setSelected(new Map([[reference.key, { reference, name }]]));
     setActive(true);
   }, []);
 
-  const toggle = useCallback((reference: WorkspaceRef) => {
+  const toggle = useCallback((reference: WorkspaceRef, name: string) => {
     setSelected((current) => {
       const next = new Map(current);
       if (next.has(reference.key)) {
         next.delete(reference.key);
       } else {
-        next.set(reference.key, reference);
+        next.set(reference.key, { reference, name });
       }
       return next;
     });
   }, []);
 
   const exit = useCallback(() => {
-    if (archivingRef.current) return;
     setSelected(new Map());
     setActive(false);
   }, []);
 
-  const archiveSelected = useCallback(() => {
-    if (archivingRef.current) return;
-    const references = [...selected.values()];
-    if (references.length === 0) {
-      setActive(false);
-      return;
-    }
-    archivingRef.current = true;
-    setArchiving(true);
-    void Promise.allSettled(
-      references.map((reference) => paseo.workspaces.ref(reference).archive()),
-    ).finally(() => {
-      archivingRef.current = false;
-      setArchiving(false);
-      setSelected(new Map());
-      setActive(false);
-    });
-  }, [paseo, selected]);
-
   const api = useMemo<WorkspaceSelectionApi>(
     () => ({
-      state: { active, selected, archiving },
+      state: { active, selected },
       enter,
       toggle,
       exit,
-      archiveSelected,
     }),
-    [active, selected, archiving, enter, toggle, exit, archiveSelected],
+    [active, selected, enter, toggle, exit],
   );
 
   return (

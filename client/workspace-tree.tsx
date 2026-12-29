@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  useAgents,
   usePaseo,
   useProject,
   useProjects,
@@ -22,6 +23,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { revealInFileManagerRpc } from "../shared/contracts";
+import { ArchiveFlowProvider, useArchiveFlow, type ArchiveTarget } from "./archive-flow";
 import { makeWorkspaceRef } from "./refs";
 import {
   navigateToNewWorkspace,
@@ -175,7 +177,12 @@ function compareWorkspaces(sort: UiPreferences["sort"]) {
   };
 }
 
-function matchesPreferences(item: PluginWorkspaceSnapshot, preferences: UiPreferences): boolean {
+function matchesPreferences(
+  item: PluginWorkspaceSnapshot,
+  preferences: UiPreferences,
+  hidden: ReadonlySet<string>,
+): boolean {
+  if (hidden.has(item.ref.key)) return false;
   if (!preferences.showBackground && item.background) return false;
   if (
     preferences.projectFilters.length > 0 &&
@@ -190,6 +197,43 @@ function matchesPreferences(item: PluginWorkspaceSnapshot, preferences: UiPrefer
     return false;
   }
   return true;
+}
+
+/**
+ * Paseo's "archive conversation" archives the agent on its own and leaves the workspace behind
+ * as an empty done row. Such a workspace has no active agent left, has finished, and remembers a
+ * prompt from its archived conversation. A workspace that is still being created (running) or has
+ * never received a prompt stays listed.
+ */
+function isArchivedConversationWorkspace(
+  item: PluginWorkspaceSnapshot,
+  activeWorkspaceKeys: ReadonlySet<string>,
+): boolean {
+  return (
+    !activeWorkspaceKeys.has(item.ref.key) &&
+    item.indicator === "done" &&
+    item.lastPromptAt !== null
+  );
+}
+
+/** Keys of workspaces whose conversations have all been archived. */
+function useArchivedConversationKeys(): ReadonlySet<string> {
+  const activeAgents = useAgents({
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const activeWorkspaceKeys = useMemo(
+    () => new Set(activeAgents.map((group) => group.key)),
+    [activeAgents],
+  );
+  const archivedGroups = useWorkspaces({
+    where: (item) => isArchivedConversationWorkspace(item, activeWorkspaceKeys),
+    groupBy: () => "archived",
+  });
+  return useMemo(
+    () =>
+      new Set(archivedGroups.flatMap((group) => group.items.map((reference) => reference.key))),
+    [archivedGroups],
+  );
 }
 
 function StatusIndicator({ indicator, theme }: { indicator: string; theme: SidebarTheme }) {
@@ -487,6 +531,7 @@ function WorkspaceRow({
 }) {
   const paseo = usePaseo();
   const toast = useToast();
+  const archiveFlow = useArchiveFlow();
   const selection = useWorkspaceSelection();
   const menuLayer = useRowMenuLayer();
   const setOpenMenuKey = menuLayer.setOpenKey;
@@ -555,9 +600,8 @@ function WorkspaceRow({
     if (busy) return;
     closeMenu();
     setBusy(true);
-    void paseo.workspaces
-      .ref(reference)
-      .archive()
+    void archiveFlow
+      .archive([{ reference, name: workspace.title }])
       .catch(() => {})
       .finally(() => setBusy(false));
   };
@@ -681,7 +725,7 @@ function WorkspaceRow({
             : `打开工作区 ${workspace.title}`
         }
         onPress={() => {
-          if (selecting) selection.toggle(reference);
+          if (selecting) selection.toggle(reference, workspace.title);
           else view.navigation.openWorkspace(reference);
         }}
         style={{
@@ -954,7 +998,7 @@ function WorkspaceRow({
                 label="选择"
                 onPress={() => {
                   closeMenu();
-                  selection.enter(reference);
+                  selection.enter(reference, workspace.title);
                 }}
               />
               <MenuRow theme={theme} icon="Archive" label="归档" onPress={archive} />
@@ -1330,14 +1374,17 @@ function CompletedSection({
   metrics,
   preferences,
   completed,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
   completed: ReadonlyMap<string, number>;
+  hidden: ReadonlySet<string>;
 }) {
   const workspaces = useWorkspaces({
-    where: (item) => completed.has(item.ref.key) && matchesPreferences(item, preferences),
+    where: (item) =>
+      completed.has(item.ref.key) && matchesPreferences(item, preferences, hidden),
     orderBy: (a, b) =>
       (completed.get(b.ref.key) ?? 0) - (completed.get(a.ref.key) ?? 0) ||
       a.ref.key.localeCompare(b.ref.key),
@@ -1363,18 +1410,20 @@ function ChatGroup({
   metrics,
   preferences,
   completed,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
   completed: ReadonlyMap<string, number>;
+  hidden: ReadonlySet<string>;
 }) {
   const workspaces = useWorkspaces({
     where: (item) =>
       item.pinnedAt === null &&
       item.project === null &&
       !completed.has(item.ref.key) &&
-      matchesPreferences(item, preferences),
+      matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces(preferences.sort),
   });
   const { openKey } = useRowMenuLayer();
@@ -1407,11 +1456,13 @@ function ProjectGroups({
   metrics,
   preferences,
   completed,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
   completed: ReadonlyMap<string, number>;
+  hidden: ReadonlySet<string>;
 }) {
   const projectRefs = useProjects({ orderBy: "displayName" });
   const projectByKey = new Map(projectRefs.map((reference) => [reference.key, reference]));
@@ -1422,7 +1473,7 @@ function ProjectGroups({
       item.pinnedAt === null &&
       item.project !== null &&
       !completed.has(item.ref.key) &&
-      matchesPreferences(item, preferences),
+      matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces(preferences.sort),
     groupBy: (item) =>
       item.project
@@ -1481,17 +1532,19 @@ function PinnedSection({
   metrics,
   preferences,
   completed,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
   completed: ReadonlyMap<string, number>;
+  hidden: ReadonlySet<string>;
 }) {
   const pinned = useWorkspaces({
     where: (item) =>
       item.pinnedAt !== null &&
       !completed.has(item.ref.key) &&
-      matchesPreferences(item, preferences),
+      matchesPreferences(item, preferences, hidden),
     orderBy: (a, b) => timestamp(b.pinnedAt) - timestamp(a.pinnedAt),
   });
   if (pinned.length === 0) return null;
@@ -1512,13 +1565,15 @@ function StatusSections({
   view,
   metrics,
   preferences,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
+  hidden: ReadonlySet<string>;
 }) {
   const groups = useWorkspaces({
-    where: (item) => matchesPreferences(item, preferences),
+    where: (item) => matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces("status"),
     groupBy: (item) => item.indicator,
   });
@@ -1548,13 +1603,15 @@ function FlatSection({
   view,
   metrics,
   preferences,
+  hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
+  hidden: ReadonlySet<string>;
 }) {
   const workspaces = useWorkspaces({
-    where: (item) => matchesPreferences(item, preferences),
+    where: (item) => matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces(preferences.sort),
   });
   if (workspaces.length === 0) return null;
@@ -1578,8 +1635,24 @@ function SelectionBar({
 }) {
   const { theme } = view;
   const selection = useWorkspaceSelection();
+  const archiveFlow = useArchiveFlow();
+  const [archiving, setArchiving] = useState(false);
   const count = selection.state.selected.size;
-  const archiving = selection.state.archiving;
+  const archiveSelected = () => {
+    if (archiving || count === 0) return;
+    const targets: ArchiveTarget[] = [...selection.state.selected.values()].map((entry) => ({
+      reference: entry.reference,
+      name: entry.name,
+    }));
+    setArchiving(true);
+    void archiveFlow
+      .archive(targets)
+      .then((archived) => {
+        if (archived > 0) selection.exit();
+      })
+      .catch(() => {})
+      .finally(() => setArchiving(false));
+  };
   return (
     <View
       style={{
@@ -1603,7 +1676,7 @@ function SelectionBar({
         accessibilityRole="button"
         accessibilityLabel="归档所选工作区"
         disabled={archiving || count === 0}
-        onPress={selection.archiveSelected}
+        onPress={archiveSelected}
         style={{
           paddingHorizontal: 10,
           paddingVertical: 4,
@@ -1642,6 +1715,7 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
   const metrics = sidebarMetrics(view.theme);
   const selection = useWorkspaceSelection();
   const completed = useCompletedUnviewed(view.active.workspace?.key ?? null);
+  const hidden = useArchivedConversationKeys();
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   useEffect(() => {
     if (!selection.state.active) return;
@@ -1662,32 +1736,41 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
                 metrics={metrics}
                 preferences={preferences}
                 completed={completed}
+                hidden={hidden}
               />
               <CompletedSection
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
                 completed={completed}
+                hidden={hidden}
               />
               <PinnedSection
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
                 completed={completed}
+                hidden={hidden}
               />
               <ProjectGroups
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
                 completed={completed}
+                hidden={hidden}
               />
             </>
           ) : null}
           {preferences.grouping === "status" ? (
-            <StatusSections view={view} metrics={metrics} preferences={preferences} />
+            <StatusSections
+              view={view}
+              metrics={metrics}
+              preferences={preferences}
+              hidden={hidden}
+            />
           ) : null}
           {preferences.grouping === "none" ? (
-            <FlatSection view={view} metrics={metrics} preferences={preferences} />
+            <FlatSection view={view} metrics={metrics} preferences={preferences} hidden={hidden} />
           ) : null}
         </ScrollView>
         {selection.state.active ? <SelectionBar view={view} metrics={metrics} /> : null}
@@ -1698,8 +1781,10 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
 
 export function WorkspaceTree({ view }: { view: PluginSidebarViewProps }) {
   return (
-    <WorkspaceSelectionProvider>
-      <WorkspaceTreeContent view={view} />
-    </WorkspaceSelectionProvider>
+    <ArchiveFlowProvider theme={view.theme}>
+      <WorkspaceSelectionProvider>
+        <WorkspaceTreeContent view={view} />
+      </WorkspaceSelectionProvider>
+    </ArchiveFlowProvider>
   );
 }
