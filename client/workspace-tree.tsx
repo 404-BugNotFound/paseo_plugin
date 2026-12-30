@@ -39,6 +39,8 @@ import {
 import { useWorkspaceLabelCatalog } from "./workspace-labels";
 import {
   useWorkspaceActivity,
+  useWorkspaceActivityActions,
+  useWorkspaceActivityUnread,
   type WorkspaceActivityBadge,
 } from "./workspace-activity";
 import {
@@ -86,9 +88,6 @@ interface SidebarMetrics {
   groupLineHeight: number;
   groupHeight: number;
   groupPadding: number;
-  sectionHeight: number;
-  sectionTop: number;
-  sectionBottom: number;
 }
 
 function sidebarMetrics(theme: SidebarTheme, compact = false): SidebarMetrics {
@@ -111,9 +110,6 @@ function sidebarMetrics(theme: SidebarTheme, compact = false): SidebarMetrics {
       groupLineHeight: Math.max(px(22), 22),
       groupHeight: Math.max(px(40), 40),
       groupPadding: Math.max(px(10), 10),
-      sectionHeight: Math.max(px(32), 32),
-      sectionTop: Math.max(px(8), 8),
-      sectionBottom: Math.max(px(6), 6),
     };
   }
   return {
@@ -130,9 +126,6 @@ function sidebarMetrics(theme: SidebarTheme, compact = false): SidebarMetrics {
     groupLineHeight: px(20),
     groupHeight: px(32),
     groupPadding: px(10),
-    sectionHeight: px(28),
-    sectionTop: px(6),
-    sectionBottom: px(6),
   };
 }
 
@@ -288,7 +281,7 @@ function StatusIndicator({
   if (indicator === "failed" || indicator === "needs_input") {
     return <Icon name="CircleHelp" size={14} color={theme.colors.statusDanger} />;
   }
-  if (completed) {
+  if (completed || indicator === "attention") {
     return (
       <View
         style={{
@@ -331,10 +324,15 @@ function WorkspaceRunBadge({
   metrics: SidebarMetrics;
 }) {
   const running = badge.kind === "running";
+  const unread = badge.kind === "unread";
   const now = useElapsedNow(running);
   const elapsedMs =
-    badge.kind === "running" ? Math.max(0, now - badge.startedAt) : badge.durationMs;
-  const text = formatElapsedDuration(elapsedMs);
+    badge.kind === "running"
+      ? Math.max(0, now - badge.startedAt)
+      : badge.kind === "completed"
+        ? badge.durationMs
+        : null;
+  const text = unread || elapsedMs === null ? "未读" : formatElapsedDuration(elapsedMs);
   const color = running ? runningBadgeColor(theme) : theme.colors.statusSuccess;
   return (
     <View
@@ -640,10 +638,13 @@ function WorkspaceRow({
   reference,
   view,
   metrics,
+  showProject = false,
 }: {
   reference: WorkspaceRef;
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
+  /** Pinned rows sit outside their project group, so they show the project name below the title. */
+  showProject?: boolean;
 }) {
   const paseo = usePaseo();
   const toast = useToast();
@@ -652,6 +653,8 @@ function WorkspaceRow({
   const menuLayer = useRowMenuLayer();
   const setOpenMenuKey = menuLayer.setOpenKey;
   const activity = useWorkspaceActivity(reference.key);
+  const locallyUnread = useWorkspaceActivityUnread(reference.key);
+  const activityActions = useWorkspaceActivityActions();
   const revealInFileManager = useRpc(revealInFileManagerRpc);
   const workspace = useWorkspace(reference, (item) => ({
     title: item.title ?? item.name,
@@ -662,6 +665,7 @@ function WorkspaceRow({
     pinnedAt: item.pinnedAt,
     branch: item.branch,
     directory: item.directory,
+    projectName: item.project === null ? null : item.projectDisplayName ?? item.project.key,
   }));
   const titleHoverRef = useHoverTitleRef(workspace?.title ?? null);
   const [hovered, setHovered] = useState(false);
@@ -704,13 +708,25 @@ function WorkspaceRow({
     workspace.status === "running"
       ? timestamp(workspace.statusEnteredAt) || Date.now()
       : Date.now();
+  // `attention` from the host and a local mark-unread both mean "needs review"; the tracked
+  // completion badge carries the run duration when one was observed.
+  const indicatorUnread =
+    workspace.indicator === "attention" ||
+    (locallyUnread &&
+      workspace.indicator !== "failed" &&
+      workspace.indicator !== "needs_input");
   const runBadge: WorkspaceActivityBadge | null =
     activity ??
     (workspace.indicator === "running"
       ? { kind: "running", startedAt: fallbackStartedAt }
-      : null);
+      : indicatorUnread
+        ? { kind: "unread" }
+        : null);
+  const showUnreadDot = activity?.kind === "completed" || indicatorUnread;
   const relativeTime = formatCompactTimeAgo(workspace.statusEnteredAt);
   const showActions = !selecting && !renaming && (hovered || menuOpen || metrics.compact);
+  // A workspace with no project is listed under the "聊天" group, so label it the same way.
+  const projectLabel = showProject ? workspace.projectName ?? "聊天" : null;
 
   const closeMenu = () => {
     setMenuOpen(false);
@@ -740,10 +756,13 @@ function WorkspaceRow({
   };
   const togglePin = () => {
     closeMenu();
+    const pinning = workspace.pinnedAt === null;
     void paseo.workspaces
       .ref(reference)
-      .setPinned(workspace.pinnedAt === null)
-      .catch(() => {});
+      .setPinned(pinning)
+      .catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : pinning ? "置顶失败" : "取消置顶失败");
+      });
   };
   const copy = (text: string, message: string) => {
     closeMenu();
@@ -770,21 +789,31 @@ function WorkspaceRow({
     void paseo.workspaces
       .ref(reference)
       .setTitle(next.length > 0 ? next : null)
-      .catch(() => {});
+      .catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : "重命名工作区失败");
+      });
   };
   const markRead = () => {
     closeMenu();
+    activityActions.clearUnread(reference.key);
     void paseo.workspaces
       .ref(reference)
       .clearAttention()
-      .catch(() => {});
+      .catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : "标记为已读失败");
+      });
   };
   const markUnread = () => {
     closeMenu();
     void paseo.workspaces
       .ref(reference)
       .markUnread()
-      .catch(() => {});
+      .then(() => {
+        activityActions.markUnread(reference.key);
+      })
+      .catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : "标记为未读失败");
+      });
   };
   const openInFileManager = () => {
     closeMenu();
@@ -817,8 +846,9 @@ function WorkspaceRow({
       });
   };
   const branch = workspace.branch;
-  const canMarkRead = workspace.indicator === "attention" || workspace.indicator === "failed";
-  const canMarkUnread = workspace.indicator === "done";
+  const isUnread = workspace.indicator === "attention" || locallyUnread;
+  const canMarkRead = isUnread || workspace.indicator === "failed";
+  const canMarkUnread = !isUnread && workspace.indicator === "done";
   const catalog = labelsQuery.data ?? [];
   const labelNames: string[] = [];
   for (const label of catalog) {
@@ -858,8 +888,12 @@ function WorkspaceRow({
             : `打开工作区 ${workspace.title}`
         }
         onPress={() => {
-          if (selecting) selection.toggle(reference, workspace.title);
-          else view.navigation.openWorkspace(reference);
+          if (selecting) {
+            selection.toggle(reference, workspace.title);
+            return;
+          }
+          activityActions.clearUnread(reference.key);
+          view.navigation.openWorkspace(reference);
         }}
         style={{
           minHeight: metrics.rowHeight,
@@ -886,7 +920,7 @@ function WorkspaceRow({
             ) : (
               <StatusIndicator
                 indicator={workspace.indicator}
-                completed={activity?.kind === "completed"}
+                completed={showUnreadDot}
                 theme={theme}
               />
             )}
@@ -965,6 +999,20 @@ function WorkspaceRow({
                 ) : null
               ) : null}
             </View>
+            {projectLabel ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: metrics.sm,
+                  lineHeight: metrics.metaLine,
+                  fontWeight: "400",
+                  opacity: 0.8,
+                }}
+              >
+                {projectLabel}
+              </Text>
+            ) : null}
             <LabelChips labels={workspace.labels} theme={theme} metrics={metrics} />
           </View>
         </View>
@@ -1449,44 +1497,6 @@ function ChatNewWorkspaceButton({
   );
 }
 
-function SectionHeader({
-  title,
-  theme,
-  metrics,
-}: {
-  title: string;
-  theme: SidebarTheme;
-  metrics: SidebarMetrics;
-}) {
-  return (
-    <View
-      style={{
-        height: metrics.sectionHeight,
-        marginHorizontal: -8,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingTop: metrics.sectionTop,
-        paddingBottom: metrics.sectionBottom,
-        paddingLeft: 16,
-        paddingRight: 20,
-      }}
-    >
-      <Text
-        numberOfLines={1}
-        style={{
-          color: theme.colors.foregroundMuted,
-          fontSize: metrics.sm,
-          fontWeight: "400",
-          lineHeight: metrics.textLine,
-        }}
-      >
-        {title}
-      </Text>
-    </View>
-  );
-}
-
 function ChatGroup({
   view,
   metrics,
@@ -1629,12 +1639,23 @@ function PinnedSection({
   const { openKey } = useRowMenuLayer();
   const raised = openKey !== null && pinned.some((reference) => reference.key === openKey);
   return (
-    <View style={menuLayerRaisedStyle(raised)}>
-      <SectionHeader title="置顶" theme={view.theme} metrics={metrics} />
+    <GroupBlock
+      title="置顶"
+      raised={raised}
+      theme={view.theme}
+      metrics={metrics}
+      icon={<Icon name="Pin" size={16} color={view.theme.colors.foregroundMuted} />}
+    >
       {pinned.map((reference) => (
-        <WorkspaceRow key={reference.key} reference={reference} view={view} metrics={metrics} />
+        <WorkspaceRow
+          key={reference.key}
+          reference={reference}
+          view={view}
+          metrics={metrics}
+          showProject
+        />
       ))}
-    </View>
+    </GroupBlock>
   );
 }
 
@@ -1819,13 +1840,13 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
         >
           {preferences.grouping === "project" ? (
             <>
-              <ChatGroup
+              <PinnedSection
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
                 hidden={hidden}
               />
-              <PinnedSection
+              <ChatGroup
                 view={view}
                 metrics={metrics}
                 preferences={preferences}

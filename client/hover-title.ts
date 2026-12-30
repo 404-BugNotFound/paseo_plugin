@@ -8,8 +8,10 @@ import { setHoverTitle } from "./web";
  */
 export function useHoverTitleRef(text: string | null | undefined) {
   const ref = useRef<Text>(null);
+  // No dependency array: the title Text can remount (for example after the rename editor closes)
+  // while the text stays the same, and the new node still needs its tooltip attribute.
   useEffect(() => {
     setHoverTitle(ref.current, text);
-  }, [text]);
+  });
   return ref;
 }

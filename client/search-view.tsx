@@ -102,7 +102,10 @@ export function EnhancedSearchView(view: PluginSidebarViewProps) {
   }
 
   return (
-    <WorkspaceActivityProvider>
+    <WorkspaceActivityProvider
+      activeWorkspaceKey={view.active.workspace?.key ?? null}
+      activeAgentKey={view.active.agent?.key ?? null}
+    >
       <View
         style={{
           flex: 1,

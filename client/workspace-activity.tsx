@@ -1,8 +1,10 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -26,7 +28,9 @@ export type WorkspaceActivityBadge =
       readonly startedAt: number;
       readonly endedAt: number;
       readonly durationMs: number;
-    };
+    }
+  /** Marked unread (or attention without a tracked run duration): check icon plus "未读". */
+  | { readonly kind: "unread" };
 
 interface WorkspaceActivityActions {
   observe(
@@ -35,6 +39,8 @@ interface WorkspaceActivityActions {
     status: WorkspaceIndicator,
     statusEnteredAt: string | null,
   ): void;
+  markUnread(key: string): void;
+  clearUnread(key: string): void;
 }
 
 const WorkspaceActivityActionsContext = createContext<WorkspaceActivityActions | null>(null);
@@ -42,6 +48,7 @@ const WorkspaceActivityBadgesContext = createContext<ReadonlyMap<
   string,
   WorkspaceActivityBadge
 > | null>(null);
+const WorkspaceActivityUnreadContext = createContext<ReadonlySet<string> | null>(null);
 
 function parseEnteredAt(value: string | null): number | null {
   if (!value) return null;
@@ -147,20 +154,68 @@ function WorkspaceActivityObserver({ reference }: { reference: WorkspaceRef }) {
  * sidebar view stays mounted (for example while the user is searching). Must wrap the sidebar
  * view content, not just the workspace tree, so switching to search results does not drop it.
  */
-export function WorkspaceActivityProvider({ children }: { children: ReactNode }) {
+export function WorkspaceActivityProvider({
+  activeWorkspaceKey,
+  activeAgentKey,
+  children,
+}: {
+  activeWorkspaceKey: string | null;
+  activeAgentKey: string | null;
+  children: ReactNode;
+}) {
   const references = useWorkspaces();
   const [badges, setBadges] = useState<ReadonlyMap<string, WorkspaceActivityBadge>>(
     () => new Map(),
   );
+  const [unreadKeys, setUnreadKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  const markUnread = useCallback((key: string) => {
+    setUnreadKeys((previous) => {
+      if (previous.has(key)) return previous;
+      const next = new Set(previous);
+      next.add(key);
+      return next;
+    });
+  }, []);
+
+  const clearUnread = useCallback((key: string) => {
+    setUnreadKeys((previous) => {
+      if (!previous.has(key)) return previous;
+      const next = new Set(previous);
+      next.delete(key);
+      return next;
+    });
+  }, []);
 
   const actions = useMemo<WorkspaceActivityActions>(
     () => ({
       observe(key, indicator, status, statusEnteredAt) {
+        if (indicator === "running" || indicator === "failed" || indicator === "needs_input") {
+          clearUnread(key);
+        }
         setBadges((previous) => updateBadges(previous, key, indicator, status, statusEnteredAt));
       },
+      markUnread,
+      clearUnread,
     }),
-    [],
+    [clearUnread, markUnread],
   );
+
+  // Entering a workspace (or its focused agent changing) clears a local unread mark for it. This
+  // keeps a mark made on the already-open workspace visible until the user actually returns to
+  // that workspace/agent, matching Paseo's unfocus-before-mark-unread behavior.
+  const previousActiveRef = useRef({
+    workspace: activeWorkspaceKey,
+    agent: activeAgentKey,
+  });
+  useEffect(() => {
+    const previous = previousActiveRef.current;
+    previousActiveRef.current = { workspace: activeWorkspaceKey, agent: activeAgentKey };
+    if (!activeWorkspaceKey) return;
+    const entered =
+      previous.workspace !== activeWorkspaceKey || previous.agent !== activeAgentKey;
+    if (entered) clearUnread(activeWorkspaceKey);
+  }, [activeWorkspaceKey, activeAgentKey, clearUnread]);
 
   const referenceSignature = references.map((reference) => reference.key).join("\u0000");
   useEffect(() => {
@@ -182,15 +237,32 @@ export function WorkspaceActivityProvider({ children }: { children: ReactNode })
       }
       return next;
     });
+    setUnreadKeys((previous) => {
+      let removed = false;
+      for (const key of previous) {
+        if (!present.has(key)) {
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) return previous;
+      const next = new Set<string>();
+      for (const key of previous) {
+        if (present.has(key)) next.add(key);
+      }
+      return next;
+    });
   }, [referenceSignature]);
 
   return (
     <WorkspaceActivityActionsContext.Provider value={actions}>
       <WorkspaceActivityBadgesContext.Provider value={badges}>
-        {references.map((reference) => (
-          <WorkspaceActivityObserver key={reference.key} reference={reference} />
-        ))}
-        {children}
+        <WorkspaceActivityUnreadContext.Provider value={unreadKeys}>
+          {references.map((reference) => (
+            <WorkspaceActivityObserver key={reference.key} reference={reference} />
+          ))}
+          {children}
+        </WorkspaceActivityUnreadContext.Provider>
       </WorkspaceActivityBadgesContext.Provider>
     </WorkspaceActivityActionsContext.Provider>
   );
@@ -199,4 +271,17 @@ export function WorkspaceActivityProvider({ children }: { children: ReactNode })
 export function useWorkspaceActivity(key: string): WorkspaceActivityBadge | null {
   const badges = useContext(WorkspaceActivityBadgesContext);
   return badges?.get(key) ?? null;
+}
+
+export function useWorkspaceActivityUnread(key: string): boolean {
+  const unread = useContext(WorkspaceActivityUnreadContext);
+  return unread?.has(key) ?? false;
+}
+
+export function useWorkspaceActivityActions(): WorkspaceActivityActions {
+  const actions = useContext(WorkspaceActivityActionsContext);
+  if (!actions) {
+    throw new Error("useWorkspaceActivityActions must be used inside WorkspaceActivityProvider");
+  }
+  return actions;
 }
