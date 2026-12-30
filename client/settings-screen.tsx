@@ -35,6 +35,15 @@ export function EnhancedSearchSettings() {
   const apiKeyRef = useRef<SettingsInputHandle>(null);
   const baseUrlRef = useRef<SettingsInputHandle>(null);
 
+  const uiStatusLabel =
+    ui.status === "loading"
+      ? "加载设置…"
+      : ui.status === "invalid"
+        ? `设置数据无效：${ui.error}`
+        : ui.status === "error"
+          ? `读取设置失败：${ui.error}`
+          : null;
+
   const overviewSection = (
     <SettingsSection title="概览面板" info="选择右侧概览面板中展示的块，默认全部展示；保存在本设备。">
       <SettingsCard>
@@ -59,15 +68,37 @@ export function EnhancedSearchSettings() {
             />
           ))
         ) : (
-          <SettingsRow
-            label={
-              ui.status === "loading"
-                ? "加载设置…"
-                : ui.status === "invalid"
-                  ? `设置数据无效：${ui.error}`
-                  : `读取设置失败：${ui.error}`
-            }
+          <SettingsRow label={uiStatusLabel ?? "读取设置失败"} />
+        )}
+        {ui.status === "ready" && ui.saveError ? (
+          <SettingsRow label={`保存失败：${ui.saveError}`} />
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+
+  const defaultOpenSection = (
+    <SettingsSection
+      title="默认打开方式"
+      info="把 Paseo 的全局首选编辑器设为系统文件管理器（Windows 为 Explorer，macOS 为 Finder，Linux 为 Files）。只影响没有单独选过编辑器的项目和新项目；在某个项目里手动选过编辑器的会保留原选择。仅桌面端生效，保存在本设备。"
+    >
+      <SettingsCard>
+        {ui.status === "ready" ? (
+          <SettingsSwitch
+            label="新项目默认用 Explorer 打开"
+            hint="工作区头部「打开」按钮和下拉菜单默认选中 Explorer；已在项目里手动选过编辑器的保持原样。"
+            value={ui.values.defaultExplorer}
+            disabled={ui.saving}
+            onValueChange={(value) => {
+              if (ui.saving) return;
+              void ui.save(
+                { ...ui.values, defaultExplorer: value },
+                ui.revision,
+              );
+            }}
           />
+        ) : (
+          <SettingsRow label={uiStatusLabel ?? "读取设置失败"} />
         )}
         {ui.status === "ready" && ui.saveError ? (
           <SettingsRow label={`保存失败：${ui.saveError}`} />
@@ -86,6 +117,7 @@ export function EnhancedSearchSettings() {
     return (
       <>
         {overviewSection}
+        {defaultOpenSection}
         <SettingsSection title="DeepSeek 余额">
           <SettingsCard>
             <SettingsRow label={message} />
@@ -107,6 +139,7 @@ export function EnhancedSearchSettings() {
   return (
     <>
       {overviewSection}
+      {defaultOpenSection}
       <SettingsSection
         title="DeepSeek 余额"
         info="用于右侧栏显示 DeepSeek API 余额；留空时回退到环境变量 DEEPSEEK_API_KEY。"

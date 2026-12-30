@@ -8,6 +8,7 @@ export const uiPreferences = defineSettings({
   schema: z.object({
     autoSelected: z.boolean().default(false),
     includeArchived: z.boolean().default(false),
+    defaultExplorer: z.boolean().default(true),
     sort: z.enum(["lastPrompt", "created", "status", "statusChange"]).default("lastPrompt"),
     grouping: z.enum(["project", "status", "none"]).default("project"),
     showBackground: z.boolean().default(false),

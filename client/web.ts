@@ -24,6 +24,7 @@ type DomEventInit = {
 
 type DomEvent = {
   preventDefault(): void;
+  stopPropagation?(): void;
 };
 
 type DomEventConstructor = new (type: string, init?: DomEventInit) => DomEvent;
@@ -35,17 +36,30 @@ type DomElement = {
   scrollHeight: number;
   clientHeight: number;
   parentElement: DomElement | null;
+  firstChild?: DomElement | null;
+  children?: ArrayLike<DomElement>;
   querySelector(selector: string): DomElement | null;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
   scrollIntoView(options?: { block?: string; behavior?: string }): void;
   getClientRects(): { length: number };
   getBoundingClientRect(): DomRect;
+  getAttribute?(name: string): string | null;
+  setAttribute?(name: string, value: string): void;
+  removeAttribute?(name: string): void;
+  addEventListener?(type: string, listener: (event: DomEvent) => void): void;
+  removeEventListener?(type: string, listener: (event: DomEvent) => void): void;
+  remove?(): void;
   click?: () => void;
   dispatchEvent?: (event: DomEvent) => boolean;
   textContent?: string;
+  innerHTML?: string;
   appendChild?: (child: DomElement) => void;
+  insertBefore?: (child: DomElement, reference: DomElement | null) => void;
+  removeChild?: (child: DomElement) => void;
 };
 
 type DomDocument = {
+  body?: DomElement | null;
   querySelector(selector: string): DomElement | null;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   createElement?: (tag: string) => DomElement;
@@ -61,6 +75,10 @@ type DomWindow = {
 type ComputedStyle = {
   backgroundColor: string;
   borderTopWidth: string;
+  backgroundImage?: string;
+  borderTopColor?: string;
+  visibility?: string;
+  display?: string;
 };
 
 type DomResizeObserver = {
@@ -69,6 +87,19 @@ type DomResizeObserver = {
 };
 
 type DomResizeObserverConstructor = new (callback: () => void) => DomResizeObserver;
+
+type DomMutationObserver = {
+  observe(target: DomElement, options: Record<string, unknown>): void;
+  disconnect(): void;
+};
+
+type DomMutationObserverConstructor = new (callback: () => void) => DomMutationObserver;
+
+type DomStorage = {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+};
 
 export interface OverlayRect {
   left: number;
@@ -150,9 +181,55 @@ function getResizeObserver(): DomResizeObserverConstructor | null {
   return typeof value === "function" ? (value as DomResizeObserverConstructor) : null;
 }
 
+function getMutationObserver(): DomMutationObserverConstructor | null {
+  const value: unknown = Reflect.get(globalThis, "MutationObserver");
+  return typeof value === "function" ? (value as DomMutationObserverConstructor) : null;
+}
+
+function getLocalStorage(): DomStorage | null {
+  let value: unknown;
+  try {
+    value = Reflect.get(globalThis, "localStorage");
+  } catch {
+    return null;
+  }
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    typeof (value as DomStorage).getItem !== "function" ||
+    typeof (value as DomStorage).setItem !== "function" ||
+    typeof (value as DomStorage).removeItem !== "function"
+  ) {
+    return null;
+  }
+  return value as DomStorage;
+}
+
+function getNavigatorUserAgent(): string {
+  const value: unknown = Reflect.get(globalThis, "navigator");
+  if (typeof value !== "object" || value === null) return "";
+  const userAgent = Reflect.get(value, "userAgent");
+  return typeof userAgent === "string" ? userAgent : "";
+}
+
+function requestFrame(callback: () => void): void {
+  const raf: unknown = Reflect.get(globalThis, "requestAnimationFrame");
+  if (typeof raf === "function") {
+    try {
+      Reflect.apply(raf, globalThis, [callback]);
+      return;
+    } catch {
+      // Fall through to the timer.
+    }
+  }
+  setTimeout(callback, 60);
+}
+
 function getComputedStyleFn(): ((element: DomElement) => ComputedStyle) | null {
   const value: unknown = Reflect.get(globalThis, "getComputedStyle");
-  return typeof value === "function" ? (value as (element: DomElement) => ComputedStyle) : null;
+  if (typeof value !== "function") return null;
+  return (element: DomElement) =>
+    Reflect.apply(value as (element: DomElement) => ComputedStyle, globalThis, [element]);
 }
 
 /** Highest ancestor of the composer input (below the chat window root) that draws the input box. */
@@ -461,6 +538,451 @@ export function ensureRunningIndicatorAnimation(): void {
   style.id = "enhanced-search-running-indicator";
   style.textContent = css;
   head.appendChild(style);
+}
+
+/** Paseo's localStorage key holding the global fallback preferred-editor target id. */
+const PASEO_PREFERRED_EDITOR_KEY = "@paseo:preferred-editor";
+
+/** Paseo's desktop editor target id for the OS file manager (Explorer, Finder, or Files). */
+export function fileManagerTargetId(): string {
+  const userAgent = getNavigatorUserAgent().toLowerCase();
+  if (userAgent.includes("win")) return "explorer";
+  if (userAgent.includes("mac")) return "finder";
+  return "file-manager";
+}
+
+/**
+ * Desktop/web only: point Paseo's global preferred-editor fallback at the OS file manager so
+ * projects without a stored choice (including every new project) default to Explorer. Projects
+ * the user picked an editor for keep their own per-project key and stay untouched.
+ */
+export function applyDefaultExplorerTarget(enabled: boolean): void {
+  if (Platform.OS !== "web") return;
+  const storage = getLocalStorage();
+  if (!storage) return;
+  const target = fileManagerTargetId();
+  try {
+    if (enabled) {
+      if (storage.getItem(PASEO_PREFERRED_EDITOR_KEY) !== target) {
+        storage.setItem(PASEO_PREFERRED_EDITOR_KEY, target);
+      }
+    } else if (storage.getItem(PASEO_PREFERRED_EDITOR_KEY) === target) {
+      storage.removeItem(PASEO_PREFERRED_EDITOR_KEY);
+    }
+  } catch {
+    // Storage can be unavailable; leave the preference untouched.
+  }
+}
+
+const COMPOSER_IMAGE_PILL_TESTID = "composer-image-attachment-pill";
+const COMPOSER_ATTACHMENT_TRAY_TESTID = "composer-attachment-tray";
+const ATTACHMENT_LINE_TESTID = "attachment-line";
+const IMAGE_PREVIEWS_TESTID = "enhanced-search-image-previews";
+const IMAGE_PREVIEWS_STYLE_ID = "enhanced-search-image-previews-style";
+/** Attribute this plugin puts on native attachment elements it hides in favor of the previews. */
+const PREVIEW_HIDDEN_ATTR = "data-ep-preview-hidden";
+
+/** Attachment overlays rendered inside the tray subtree that must not feed the preview strip. */
+const ATTACHMENT_LIST_TESTIDS: Record<string, true> = {
+  "attachment-list": true,
+  "attachment-sheet": true,
+  "attachment-lightbox": true,
+};
+
+const IMAGE_PREVIEWS_CSS = [
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; width: 100%; max-width: 100%; }`,
+  // Collapse the native attachment line without removing it from layout: Paseo measures its
+  // width to decide chip overflow, and display:none would report a zero width and churn renders.
+  `[${PREVIEW_HIDDEN_ATTR}="line"] { height: 0 !important; min-height: 0 !important; max-height: 0 !important; overflow: hidden !important; padding-top: 0 !important; padding-bottom: 0 !important; margin-top: 0 !important; margin-bottom: 0 !important; border-top-width: 0 !important; border-bottom-width: 0 !important; visibility: hidden !important; pointer-events: none !important; }`,
+  `[${PREVIEW_HIDDEN_ATTR}="chip"] { display: none !important; }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview { position: relative; flex: none; width: 84px; height: 84px; }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview-frame { display: block; width: 100%; height: 100%; padding: 0; margin: 0; border: 0; border-radius: 12px; overflow: hidden; background: rgba(127, 127, 127, 0.18); cursor: zoom-in; box-shadow: 0 0 0 1px rgba(127, 127, 127, 0.28), 0 4px 12px rgba(0, 0, 0, 0.22); transition: transform 120ms ease; appearance: none; -webkit-appearance: none; }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview-frame:hover { transform: translateY(-1px); }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview-frame img { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview-remove { position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; border-radius: 999px; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.62); color: #fff; font: 600 15px/1 system-ui, sans-serif; cursor: pointer; user-select: none; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }`,
+  `[data-testid="${IMAGE_PREVIEWS_TESTID}"] .ep-image-preview-remove:hover { background: rgba(0, 0, 0, 0.82); }`,
+].join(" ");
+
+function ensureImagePreviewStyles(doc: DomDocument): void {
+  const head = doc.querySelector("head");
+  if (!doc.createElement || !head?.appendChild) return;
+  const existing = head.querySelector(`#${IMAGE_PREVIEWS_STYLE_ID}`);
+  if (existing) {
+    existing.textContent = IMAGE_PREVIEWS_CSS;
+    return;
+  }
+  const style = doc.createElement("style");
+  style.id = IMAGE_PREVIEWS_STYLE_ID;
+  style.textContent = IMAGE_PREVIEWS_CSS;
+  head.appendChild(style);
+}
+
+interface ComposerPreviewEntry {
+  /** Native chip element used to proxy lightbox and remove clicks. */
+  chip: DomElement;
+  url: string;
+  /** Visible native pill to hide; Paseo's overflow census chips are already invisible. */
+  hideTarget: DomElement | null;
+  line: DomElement;
+  /** True when the attachment line holds nothing but these images. */
+  onlyImages: boolean;
+}
+
+interface ComposerPreviewGroup {
+  box: DomElement;
+  tray: DomElement;
+  entries: ComposerPreviewEntry[];
+}
+
+interface MountedPreviewStrip {
+  box: DomElement;
+  tray: DomElement;
+  root: DomElement;
+  signature: string;
+}
+
+function getTestId(element: DomElement): string | null {
+  return element.getAttribute?.("data-testid") ?? null;
+}
+
+/** True when an attachment popover or lightbox sits between element and stopAt. */
+function isInsideAttachmentOverlay(element: DomElement, stopAt: DomElement | null): boolean {
+  let current: DomElement | null = element.parentElement;
+  while (current && current !== stopAt) {
+    const testId = getTestId(current);
+    if (testId && ATTACHMENT_LIST_TESTIDS[testId]) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function hasAriaHiddenAncestor(element: DomElement, stopAt: DomElement): boolean {
+  let current: DomElement | null = element.parentElement;
+  while (current && current !== stopAt) {
+    if ((current.getAttribute?.("aria-hidden") ?? "") === "true") return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function hasImageDescendant(element: DomElement): boolean {
+  return element.querySelector("img") !== null;
+}
+
+/** The composer input box: the nearest ancestor of the tray that draws a background or border. */
+function findComposerBoxForTray(tray: DomElement): DomElement | null {
+  const getStyle = getComputedStyleFn();
+  const parent = tray.parentElement;
+  if (!getStyle) return parent;
+  let node: DomElement | null = parent;
+  for (let depth = 0; node && depth < 6; depth += 1) {
+    const style = getStyle(node);
+    const hasBackground =
+      style.backgroundColor !== "rgba(0, 0, 0, 0)" &&
+      style.backgroundColor !== "transparent" &&
+      style.backgroundColor !== "";
+    const borderWidth = Number.parseFloat(style.borderTopWidth ?? "");
+    if (hasBackground || borderWidth > 0) return node;
+    node = node.parentElement;
+  }
+  return parent;
+}
+
+/** The preview image URL rendered inside Paseo's image attachment pill. */
+function previewUrlFromPill(pill: DomElement): string | null {
+  for (const image of Array.from(pill.querySelectorAll("img"))) {
+    const src = image.getAttribute?.("src")?.trim();
+    if (src) return src;
+  }
+  const getStyle = getComputedStyleFn();
+  if (!getStyle) return null;
+  for (const node of [pill, ...Array.from(pill.querySelectorAll("*"))]) {
+    const match = /url\((["']?)(.*?)\1\)/.exec(getStyle(node).backgroundImage ?? "");
+    if (match?.[2]) return match[2];
+  }
+  return null;
+}
+
+function isComposerBoxOnScreen(box: DomElement): boolean {
+  if (!isVisible(box)) return false;
+  const rect = box.getBoundingClientRect();
+  if (rect.width < 40 || rect.height < 20) return false;
+  const win = getWindow();
+  if (win && (rect.bottom <= 0 || rect.top >= win.innerHeight)) return false;
+  return true;
+}
+
+/** Visible image pills inside an attachment line (Paseo drops the testID on census chips). */
+function visibleImagePillsInLine(line: DomElement): DomElement[] {
+  return Array.from(line.querySelectorAll(`[data-testid="${COMPOSER_IMAGE_PILL_TESTID}"]`)).filter(
+    (pill) => !hasAriaHiddenAncestor(pill, line),
+  );
+}
+
+/** Aria-hidden overflow census rows inside an attachment line, outermost only. */
+function hiddenChipRowsInLine(line: DomElement): DomElement[] {
+  return Array.from(line.querySelectorAll('[aria-hidden="true"]')).filter(
+    (row) => !hasAriaHiddenAncestor(row, line),
+  );
+}
+
+/**
+ * True when every attachment chip in the line is an image. Visible pills carry the image
+ * testID; when the row overflows, Paseo renders an aria-hidden census row whose chips have no
+ * testID, and a summary chip stands in for them.
+ */
+function lineHasOnlyImages(line: DomElement): boolean {
+  const pills = visibleImagePillsInLine(line);
+  if (pills.length > 0) {
+    const row = pills[0].parentElement;
+    const children = row?.children ? Array.from(row.children) : [];
+    return (
+      children.length > 0 && children.every((child) => getTestId(child) === COMPOSER_IMAGE_PILL_TESTID)
+    );
+  }
+  for (const row of hiddenChipRowsInLine(line)) {
+    const children = row.children ? Array.from(row.children) : [];
+    if (children.length > 0 && children.every(hasImageDescendant)) return true;
+  }
+  return false;
+}
+
+function collectTrayPreviewGroup(tray: DomElement): ComposerPreviewGroup | null {
+  if (isInsideAttachmentOverlay(tray, null)) return null;
+  const box = findComposerBoxForTray(tray);
+  if (!box || !isComposerBoxOnScreen(box)) return null;
+  const lines = Array.from(tray.querySelectorAll(`[data-testid="${ATTACHMENT_LINE_TESTID}"]`)).filter(
+    (line) => !isInsideAttachmentOverlay(line, tray),
+  );
+  const entries: ComposerPreviewEntry[] = [];
+  for (const line of lines) {
+    const onlyImages = lineHasOnlyImages(line);
+    const pills = visibleImagePillsInLine(line);
+    if (pills.length > 0) {
+      for (const pill of pills) {
+        const url = previewUrlFromPill(pill);
+        if (url) entries.push({ chip: pill, url, hideTarget: pill, line, onlyImages });
+      }
+      continue;
+    }
+    // Overflow: the visible chips are replaced by a summary chip, while the aria-hidden
+    // census chips keep the same open and remove handlers, so they proxy our previews.
+    for (const row of hiddenChipRowsInLine(line)) {
+      const children = row.children ? Array.from(row.children) : [];
+      for (const chip of children) {
+        if (!hasImageDescendant(chip)) continue;
+        const url = previewUrlFromPill(chip);
+        if (url) entries.push({ chip, url, hideTarget: null, line, onlyImages });
+      }
+    }
+  }
+  if (entries.length === 0) return null;
+  return { box, tray, entries };
+}
+
+function collectComposerImageGroups(doc: DomDocument): ComposerPreviewGroup[] {
+  const trays = Array.from(doc.querySelectorAll(`[data-testid="${COMPOSER_ATTACHMENT_TRAY_TESTID}"]`));
+  const groups: ComposerPreviewGroup[] = [];
+  for (const tray of trays) {
+    const group = collectTrayPreviewGroup(tray);
+    if (group) groups.push(group);
+  }
+  return groups;
+}
+
+/** The pill's clickable body (opens Paseo's lightbox) and its remove button. */
+function findPillButtons(pill: DomElement): { body: DomElement | null; remove: DomElement | null } {
+  let buttons = Array.from(pill.querySelectorAll('[role="button"]'));
+  if (buttons.length === 0) {
+    buttons = Array.from(pill.querySelectorAll('[tabindex="0"]'));
+  }
+  if (buttons.length === 0) return { body: pill, remove: null };
+  const body = buttons.find((button) => button.querySelector("img")) ?? buttons[0] ?? null;
+  const remove = buttons.length > 1 ? buttons.find((button) => button !== body) ?? null : null;
+  return { body, remove };
+}
+
+function clickCurrentPillBody(box: DomElement, index: number): void {
+  const doc = getDocument();
+  if (!doc) return;
+  const group = collectComposerImageGroups(doc).find((entry) => entry.box === box);
+  const chip = group?.entries[index]?.chip;
+  if (!chip) return;
+  const { body } = findPillButtons(chip);
+  if (body) dispatchPressSequence(body);
+}
+
+function clickCurrentPillRemove(box: DomElement, index: number): void {
+  const doc = getDocument();
+  if (!doc) return;
+  const group = collectComposerImageGroups(doc).find((entry) => entry.box === box);
+  const chip = group?.entries[index]?.chip;
+  if (!chip) return;
+  const { remove } = findPillButtons(chip);
+  if (remove) dispatchPressSequence(remove);
+}
+
+function removeElement(element: DomElement): void {
+  if (element.remove) {
+    element.remove();
+    return;
+  }
+  element.parentElement?.removeChild?.(element);
+}
+
+function rebuildPreviewStrip(
+  doc: DomDocument,
+  mount: MountedPreviewStrip,
+  group: ComposerPreviewGroup,
+): void {
+  const root = mount.root;
+  if (root.innerHTML !== undefined) {
+    root.innerHTML = "";
+  } else {
+    while (root.firstChild) root.removeChild?.(root.firstChild);
+  }
+  const createElement = doc.createElement;
+  if (!createElement) return;
+  const create = (tag: string) => createElement.call(doc, tag);
+  group.entries.forEach((entry, index) => {
+    const card = create("div");
+    card.setAttribute?.("class", "ep-image-preview");
+    const frame = create("button");
+    frame.setAttribute?.("type", "button");
+    frame.setAttribute?.("class", "ep-image-preview-frame");
+    frame.setAttribute?.("aria-label", "打开图片预览");
+    const image = create("img");
+    image.setAttribute?.("src", entry.url);
+    image.setAttribute?.("alt", "");
+    image.setAttribute?.("draggable", "false");
+    frame.appendChild?.(image);
+    card.appendChild?.(frame);
+    const remove = create("div");
+    remove.setAttribute?.("class", "ep-image-preview-remove");
+    remove.setAttribute?.("role", "button");
+    remove.setAttribute?.("aria-label", "移除图片附件");
+    remove.textContent = "×";
+    card.appendChild?.(remove);
+    frame.addEventListener?.("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation?.();
+      clickCurrentPillBody(mount.box, index);
+    });
+    remove.addEventListener?.("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation?.();
+      clickCurrentPillRemove(mount.box, index);
+    });
+    root.appendChild?.(card);
+  });
+}
+
+/**
+ * Desktop/web only: replaces the composer's small image attachment pills with large thumbnails
+ * rendered in flow at the top of the composer input box, so the box grows to contain them.
+ * Clicking a thumbnail opens Paseo's own image lightbox; the corner button removes the
+ * attachment. Native platforms no-op.
+ */
+export function ensureImageAttachmentPreviews(): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const doc = getDocument();
+  const body = doc?.body ?? null;
+  const createElement = doc?.createElement;
+  if (!doc || !body || !createElement || !body.appendChild) return () => {};
+  const create = (tag: string) => createElement.call(doc, tag);
+  ensureImagePreviewStyles(doc);
+  const MutationObserverCtor = getMutationObserver();
+  const observerOptions: Record<string, unknown> = {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["src", "style", "class", "aria-hidden"],
+  };
+  const mounts: MountedPreviewStrip[] = [];
+  let observer: DomMutationObserver | null = null;
+  let pending: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const schedule = () => {
+    if (disposed || pending !== null) return;
+    pending = setTimeout(() => {
+      pending = null;
+      update();
+    }, 80);
+  };
+
+  const update = () => {
+    if (disposed) return;
+    const trays = doc.querySelectorAll(`[data-testid="${COMPOSER_ATTACHMENT_TRAY_TESTID}"]`);
+    if (trays.length === 0 && mounts.length === 0) return;
+    observer?.disconnect();
+    try {
+      for (const marked of Array.from(doc.querySelectorAll(`[${PREVIEW_HIDDEN_ATTR}]`))) {
+        marked.removeAttribute?.(PREVIEW_HIDDEN_ATTR);
+      }
+      const groups = collectComposerImageGroups(doc);
+      for (let index = mounts.length - 1; index >= 0; index -= 1) {
+        const mount = mounts[index];
+        if (!groups.some((group) => group.box === mount.box && group.tray === mount.tray)) {
+          removeElement(mount.root);
+          mounts.splice(index, 1);
+        }
+      }
+      for (const group of groups) {
+        for (const entry of group.entries) {
+          if (entry.onlyImages) {
+            entry.line.setAttribute?.(PREVIEW_HIDDEN_ATTR, "line");
+          } else if (entry.hideTarget) {
+            entry.hideTarget.setAttribute?.(PREVIEW_HIDDEN_ATTR, "chip");
+          }
+        }
+        let mount = mounts.find((entry) => entry.box === group.box && entry.tray === group.tray);
+        if (!mount) {
+          const root = create("div");
+          root.setAttribute?.("data-testid", IMAGE_PREVIEWS_TESTID);
+          if (group.tray.insertBefore) {
+            group.tray.insertBefore(root, group.tray.firstChild ?? null);
+          } else {
+            group.tray.appendChild?.(root);
+          }
+          mount = { box: group.box, tray: group.tray, root, signature: "" };
+          mounts.push(mount);
+        }
+        const signature = group.entries.map((entry) => entry.url).join("\n");
+        if (signature !== mount.signature) {
+          mount.signature = signature;
+          rebuildPreviewStrip(doc, mount, group);
+        }
+      }
+    } finally {
+      if (!disposed && MutationObserverCtor) {
+        if (!observer) observer = new MutationObserverCtor(schedule);
+        observer.observe(body, observerOptions);
+      }
+    }
+  };
+
+  if (MutationObserverCtor) {
+    observer = new MutationObserverCtor(schedule);
+    observer.observe(body, observerOptions);
+  }
+  update();
+
+  return () => {
+    disposed = true;
+    if (pending !== null) {
+      clearTimeout(pending);
+      pending = null;
+    }
+    observer?.disconnect();
+    for (const marked of Array.from(doc.querySelectorAll(`[${PREVIEW_HIDDEN_ATTR}]`))) {
+      marked.removeAttribute?.(PREVIEW_HIDDEN_ATTR);
+    }
+    for (const mount of mounts) removeElement(mount.root);
+    mounts.length = 0;
+    const styleElement = doc.querySelector(`#${IMAGE_PREVIEWS_STYLE_ID}`);
+    if (styleElement) removeElement(styleElement);
+  };
 }
 
 /** Desktop/web only: run the listener when Escape is pressed. Native platforms no-op. */

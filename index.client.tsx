@@ -14,7 +14,11 @@ import {
 } from "./client/header-buttons";
 import { EnhancedSearchView } from "./client/search-view";
 import { EnhancedSearchSettings } from "./client/settings-screen";
-import { ensureRunningIndicatorAnimation } from "./client/web";
+import {
+  applyDefaultExplorerTarget,
+  ensureImageAttachmentPreviews,
+  ensureRunningIndicatorAnimation,
+} from "./client/web";
 import { uiPreferences } from "./shared/preferences";
 
 const VIEW_ID = "enhanced-search";
@@ -36,6 +40,13 @@ function EnhancedSearchFooterEntry({
   const [active, setActive] = useState(() => client.sidebarView.isActive(VIEW_ID));
   const autoSelectAttempted = useRef(false);
   const workspaces = useWorkspaces();
+  const defaultExplorerEnabled =
+    settings.status === "ready" ? settings.values.defaultExplorer : null;
+
+  useEffect(() => {
+    if (defaultExplorerEnabled === null) return;
+    applyDefaultExplorerTarget(defaultExplorerEnabled);
+  }, [defaultExplorerEnabled]);
 
   useEffect(() => {
     const update = () => setActive(client.sidebarView.isActive(VIEW_ID));
@@ -75,6 +86,7 @@ function EnhancedSearchFooterEntry({
 export default function contribute(client: PluginClientContext) {
   ensureRunningIndicatorAnimation();
   const cleanups: Array<() => void | Promise<void>> = [];
+  cleanups.push(ensureImageAttachmentPreviews());
   cleanups.push(
     client.addSidebarView({
       id: VIEW_ID,
