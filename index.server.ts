@@ -3,7 +3,8 @@ import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { spawnProcess } from "@getpaseo/plugin/server";
 import { fetchDeepSeekBalance } from "./server/deepseek";
-import { scanMcpServers, setMcpServerEnabled, watchMcpConfigs } from "./server/mcp";
+import { McpRevisionTracker, scanMcpServers, setMcpServerEnabled, watchMcpConfigs } from "./server/mcp";
+import { createMcpSyncRuntime } from "./server/mcp-sync";
 import {
   deepseekBalanceRpc,
   mcpListRpc,
@@ -33,7 +34,24 @@ function openInFileManager(target: string): void {
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(serverPreferences);
-  const paseoHome = path.resolve(server.dataDir, "..", "..");
+  const storageDir = server.dataDir;
+  const mcpRevisions = new McpRevisionTracker(path.join(storageDir, "mcp-revisions.json"));
+  const scan = () => scanMcpServers({ storageDir, revisions: mcpRevisions });
+  const mcpSync = createMcpSyncRuntime({
+    paseo: server.paseo,
+    scan,
+    acknowledge: (provider) => mcpRevisions.acknowledge(provider),
+  });
+  const mcpSubscribers = new Set<() => void>();
+  const stopWatchingMcp = watchMcpConfigs(() => {
+    for (const push of mcpSubscribers) void push();
+    mcpSync.requestSync();
+  });
+  server.addHook("agent.turn.after", async ({ agent }) => {
+    mcpSync.handleTurnEnded(agent);
+  });
+  // Catch up on changes made while the plugin or daemon was not running.
+  mcpSync.requestSync();
 
   server.handle(deepseekBalanceRpc, async () => {
     const state = await settings.read();
@@ -74,28 +92,31 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(mcpListRpc, async () => scanMcpServers(paseoHome));
+  server.handle(mcpListRpc, async () => scan());
 
   server.handle(mcpSetEnabledRpc, async (input) => {
-    setMcpServerEnabled(paseoHome, input.provider, input.name, input.enabled);
-    return scanMcpServers(paseoHome);
+    setMcpServerEnabled(input.name, input.enabled, { storageDir });
+    const snapshot = scan();
+    mcpSync.requestSync();
+    return snapshot;
   });
 
   server.handle(mcpWatchSubscription, async (_input, context) => {
     const push = async () => {
       if (context.signal.aborted) return;
       try {
-        await context.push(scanMcpServers(paseoHome));
+        await context.push(scan());
       } catch {
         // The subscriber went away; cleanup runs from the abort signal.
       }
     };
     await push();
-    const stop = watchMcpConfigs(paseoHome, () => {
-      void push();
-    });
-    context.signal.addEventListener("abort", stop, { once: true });
-    return () => stop();
+    mcpSubscribers.add(push);
+    const remove = () => {
+      mcpSubscribers.delete(push);
+    };
+    context.signal.addEventListener("abort", remove, { once: true });
+    return remove;
   });
 
   server.handle(revealInFileManagerRpc, async (input, context) => {
@@ -124,5 +145,8 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  return () => {};
+  return () => {
+    stopWatchingMcp();
+    mcpSync.dispose();
+  };
 }

@@ -23,23 +23,25 @@ export const deepseekBalanceRpc = defineRpc({
 
 export const mcpServerSchema = z.object({
   name: z.string(),
-  provider: z.string(),
   enabled: z.boolean(),
-  transport: z.string(),
-  detail: z.string(),
-  sourcePath: z.string(),
+  providers: z.array(z.string()),
+});
+
+export const mcpFileStatusSchema = z.object({
+  provider: z.string(),
+  path: z.string(),
+  exists: z.boolean(),
+  error: z.string().nullable(),
 });
 
 export const mcpSnapshotSchema = z.object({
   servers: z.array(mcpServerSchema),
   scannedAt: z.string(),
-  files: z.array(
-    z.object({
-      path: z.string(),
-      exists: z.boolean(),
-      error: z.string().nullable(),
-    }),
-  ),
+  files: z.array(mcpFileStatusSchema),
+  supportedProviders: z.array(z.string()),
+  revisions: z.record(z.string(), z.string()),
+  changedAt: z.record(z.string(), z.number().nullable()),
+  pendingChanges: z.record(z.string(), z.array(z.string())),
 });
 
 export type McpServer = z.infer<typeof mcpServerSchema>;
@@ -56,7 +58,6 @@ export const mcpSetEnabledRpc = defineRpc({
   name: "mcp.set-enabled",
   permissions: ["workspace.write"],
   input: z.object({
-    provider: z.string(),
     name: z.string(),
     enabled: z.boolean(),
   }),

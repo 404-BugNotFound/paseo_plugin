@@ -3,8 +3,9 @@ import {
   useSettings,
   useWorkspaces,
   type PluginClientContext,
+  type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { SidebarFooterIcon } from "@getpaseo/plugin/client/ui";
 import { ChatInspectorOverlay } from "./client/chat-inspector-overlay";
 import { ChatJumpBridge } from "./client/chat-jump-bridge";
 import {
@@ -18,7 +19,19 @@ import { uiPreferences } from "./shared/preferences";
 
 const VIEW_ID = "enhanced-search";
 
-function EnhancedSearchSidebarEntry({ client }: { client: PluginClientContext }) {
+/**
+ * Phone entry: on compact (phone) layouts the icon lives in the More sheet, giving a way back
+ * to the enhanced-search view; Paseo draws a "插件" (Plugins) group above the sidebar view when
+ * the entry is a header item, so the entry lives in the footer instead. On wide (desktop)
+ * layouts the icon is hidden: the sidebar view is already switched through
+ * Settings > Sidebar > Sidebar view (or the Command Center item), so the footer strip does not
+ * need an extra magnifier that stays highlighted while the view is active. The auto-select
+ * effect still runs on every layout because the component itself stays mounted.
+ */
+function EnhancedSearchFooterEntry({
+  client,
+  layout,
+}: PluginSidebarItemProps & { client: PluginClientContext }) {
   const settings = useSettings(uiPreferences);
   const [active, setActive] = useState(() => client.sidebarView.isActive(VIEW_ID));
   const autoSelectAttempted = useRef(false);
@@ -46,11 +59,12 @@ function EnhancedSearchSidebarEntry({ client }: { client: PluginClientContext })
     void client.sidebarView.select(VIEW_ID).catch(() => {});
   }, [client, settings]);
 
-  if (active) return null;
+  if (!layout.compact) return null;
   return (
-    <SidebarRow
+    <SidebarFooterIcon
       icon="Search"
       label="增强搜索"
+      active={active}
       onPress={() => {
         void client.sidebarView.select(VIEW_ID).catch(() => {});
       }}
@@ -70,10 +84,10 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
   cleanups.push(
-    client.addSidebarHeaderItem({
+    client.addSidebarFooterIcon({
       id: "enhanced-search-entry",
       title: "增强搜索",
-      Component: () => <EnhancedSearchSidebarEntry client={client} />,
+      Component: (props) => <EnhancedSearchFooterEntry {...props} client={client} />,
     }),
   );
   cleanups.push(

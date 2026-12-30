@@ -33,7 +33,10 @@ import {
   type McpServer,
   type McpSnapshot,
 } from "../shared/contracts";
+import { mcpSessionSyncState } from "../shared/mcp-sync";
 import { defaultUiPreferences, uiPreferences } from "../shared/preferences";
+import { formatElapsedDuration } from "./duration";
+import { useHoverTitleRef } from "./hover-title";
 
 type PanelTheme = PluginSurfaceProps["theme"];
 type PanelLayout = PluginSurfaceProps["layout"];
@@ -168,11 +171,13 @@ function Card({
   theme,
   title,
   trailing,
+  afterTitle,
   children,
 }: {
   theme: PanelTheme;
   title: string;
   trailing?: ReactNode;
+  afterTitle?: ReactNode;
   children: ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -201,6 +206,7 @@ function Card({
             color={theme.colors.foregroundMuted}
           />
         </Pressable>
+        {afterTitle}
         <View style={{ flex: 1 }} />
         {trailing}
       </View>
@@ -751,46 +757,120 @@ function UsageCard({ theme, client }: { theme: PanelTheme; client: PluginClientC
   );
 }
 
-function SubagentStatusDot({ status, theme }: { status: string; theme: PanelTheme }) {
-  if (status === "running" || status === "in_progress") {
-    return (
-      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-        <ActivityIndicator
-          size="small"
-          color={theme.colors.statusSuccess}
-          style={{ transform: [{ scale: 0.5 }] }}
-        />
-      </View>
-    );
-  }
-  if (status === "failed" || status === "error") {
-    return (
-      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-        <Icon name="X" size={11} color={theme.colors.statusDanger} />
-      </View>
-    );
-  }
-  const color =
-    status === "completed" || status === "idle" || status === "closed" || status === "done" || status === "canceled"
-      ? theme.colors.foregroundMuted
-      : theme.colors.statusWarning;
+const SUBAGENT_SEGMENT_SEPARATOR = /\s*·\s*/;
+const SUBAGENT_TOKEN_SEGMENT = /^([0-9]+(?:[.,][0-9]+)?)\s*([kKmM]?)\s*tokens?$/i;
+
+const ACTIVE_SUBAGENT_STATUSES: Record<string, true> = {
+  running: true,
+  in_progress: true,
+  initializing: true,
+  starting: true,
+  needs_input: true,
+  waiting: true,
+  pending: true,
+};
+
+function isSubagentActive(status: string): boolean {
+  return ACTIVE_SUBAGENT_STATUSES[status] === true;
+}
+
+function subagentRunningColor(theme: PanelTheme): string {
+  return theme.appearance === "dark" ? "#5caaf6" : "#268ae0";
+}
+
+function subagentStatusTone(status: string, theme: PanelTheme): string {
+  if (isSubagentActive(status)) return subagentRunningColor(theme);
+  if (status === "failed" || status === "error") return theme.colors.statusDanger;
+  if (status === "canceled") return theme.colors.foregroundMuted;
+  return theme.colors.statusSuccess;
+}
+
+function SubagentStatusIcon({ status, theme }: { status: string; theme: PanelTheme }) {
+  const active = isSubagentActive(status);
+  const failed = status === "failed" || status === "error";
+  const canceled = status === "canceled";
+  const name = active ? "CircleDot" : failed ? "CircleX" : canceled ? "CircleSlash" : "CircleCheck";
   return (
-    <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-      <View
-        style={{
-          width: 6,
-          height: 6,
-          borderRadius: 3,
-          backgroundColor: color,
-          opacity: status === "completed" ? 0.5 : 1,
-        }}
-      />
+    <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
+      <Icon name={name} size={15} color={subagentStatusTone(status, theme)} />
     </View>
   );
 }
 
-const SUBAGENT_SEGMENT_SEPARATOR = /\s*·\s*/;
-const SUBAGENT_TOKEN_SEGMENT = /^\d+(?:[.,]\d+)?\s*k?\s*tokens?$/i;
+function useSubagentNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const update = () => setNow(Date.now());
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return active ? Math.max(now, Date.now()) : now;
+}
+
+function normalizeModelKey(value: string): string {
+  return value
+    .trim()
+    .replace(/^.*[/\\]/, "")
+    .replace(/\s*\([^)]*\)\s*$/, "")
+    .replace(/\s*\[[^\]]*\]\s*$/, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function modelContextWindow(
+  models: readonly {
+    id: string;
+    label: string;
+    aliases: readonly string[];
+    contextWindowMaxTokens: number | null;
+  }[],
+  modelLabel: string | undefined,
+): number | null {
+  if (!modelLabel) return null;
+  const target = normalizeModelKey(modelLabel);
+  if (!target) return null;
+  for (const model of models) {
+    if (typeof model.contextWindowMaxTokens !== "number" || model.contextWindowMaxTokens <= 0) {
+      continue;
+    }
+    const candidates = [model.id, model.label, ...model.aliases].map(normalizeModelKey);
+    if (candidates.includes(target)) return model.contextWindowMaxTokens;
+  }
+  return null;
+}
+
+function useProviderModels(provider: string | null) {
+  const paseo = usePaseo();
+  return useQuery({
+    queryKey: ["enhanced-search", "provider-models", provider],
+    enabled: provider !== null,
+    queryFn: async () => {
+      if (!provider) return [];
+      try {
+        const result = await paseo.providers.listModels(
+          provider as Parameters<typeof paseo.providers.listModels>[0],
+        );
+        return (result.models ?? []).map((model) => ({
+          id: model.id,
+          label: model.label,
+          aliases: model.aliases ?? [],
+          contextWindowMaxTokens: model.contextWindowMaxTokens ?? null,
+          defaultThinkingOptionId: model.defaultThinkingOptionId ?? null,
+          thinkingOptions: (model.thinkingOptions ?? []).map((option) => ({
+            id: option.id,
+            label: option.label,
+          })),
+        }));
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+}
 
 function formatThinkingLabel(value: string): string {
   const trimmed = value.trim();
@@ -812,94 +892,202 @@ function shortenModelId(modelId: string): string {
   return slash >= 0 && slash < modelId.length - 1 ? modelId.slice(slash + 1) : modelId;
 }
 
+interface ProviderSubagentSummary {
+  label: string;
+  meta?: string;
+  modelLabel?: string;
+  tokens?: number;
+}
+
+function parseTokenSegment(part: string): number | null {
+  const match = SUBAGENT_TOKEN_SEGMENT.exec(part.trim());
+  if (!match) return null;
+  const value = Number.parseFloat(match[1].replace(",", "."));
+  if (!Number.isFinite(value)) return null;
+  const suffix = match[2].toLowerCase();
+  const factor = suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1;
+  return Math.round(value * factor);
+}
+
 /**
  * Provider subagents carry the task type in `title` and the task title in `description`.
  * The model and thinking level are folded into `subtitle` by the provider (for example
- * "Explore · Opus 4.5 · High · 12k tokens"), so strip the leading type and the trailing
- * token count to keep only the model and effort segments.
+ * "Explore · Opus 4.5 · High · 12k tokens"). The row shows the task title prominently, with
+ * "type · model / effort" underneath and the token segment as a right-hand stat.
+ * OMP folds the resolved model into the title ("探索 · model (provider)"), which is handled too.
  */
 function providerSubagentPresentation(subagent: {
   id: string;
   title: string | null;
   description: string | null;
   subtitle?: string | null;
-}): { label: string; meta: string | undefined } {
-  const type = subagent.title?.trim() ?? "";
+}): ProviderSubagentSummary {
+  const rawTitle = subagent.title?.trim() ?? "";
   const description = subagent.description?.trim() ?? "";
   const subtitle = subagent.subtitle?.trim() ?? "";
-  let typeLabel = type;
-  let meta = "";
+  let typeLabel = rawTitle;
+  let modelLabel = "";
+  let thinkingLabel = "";
+  let tokens: number | undefined;
   if (subtitle) {
     const parts = subtitle
       .split(SUBAGENT_SEGMENT_SEPARATOR)
       .map((part) => part.trim())
       .filter(Boolean);
-    const first = parts[0];
+    let rest = parts;
+    const first = rest[0];
     const hasTypePrefix =
-      first !== undefined && type.length > 0 && first.toLowerCase() === type.toLowerCase();
-    meta = (hasTypePrefix ? parts.slice(1) : parts)
-      .filter((part) => !SUBAGENT_TOKEN_SEGMENT.test(part))
-      .join(" · ");
-  } else if (type) {
-    // OMP folds the resolved model into the title: "agent · model (provider)".
-    const separatorIndex = type.indexOf(" · ");
+      first !== undefined && typeLabel.length > 0 && first.toLowerCase() === typeLabel.toLowerCase();
+    if (hasTypePrefix) rest = rest.slice(1);
+    for (const part of rest) {
+      const count = parseTokenSegment(part);
+      if (count !== null) {
+        if (tokens === undefined) tokens = count;
+        continue;
+      }
+      if (!modelLabel) {
+        modelLabel = part;
+      } else if (!thinkingLabel) {
+        thinkingLabel = part;
+      } else {
+        thinkingLabel = `${thinkingLabel} · ${part}`;
+      }
+    }
+  } else if (typeLabel) {
+    const separatorIndex = typeLabel.indexOf(" · ");
     if (separatorIndex > 0) {
-      const head = type.slice(0, separatorIndex).trim();
-      const tail = type.slice(separatorIndex + 3).trim();
+      const head = typeLabel.slice(0, separatorIndex).trim();
+      const tail = typeLabel.slice(separatorIndex + 3).trim();
       if (head && tail) {
         typeLabel = head;
-        meta = tail;
+        modelLabel = tail;
       }
     }
   }
-  const label =
-    typeLabel && description && typeLabel.toLowerCase() !== description.toLowerCase()
-      ? `${typeLabel} · ${description}`
-      : typeLabel || description || type || subagent.id;
-  return { label, meta: meta || undefined };
+  const label = description || (modelLabel ? typeLabel : "") || rawTitle || subagent.id;
+  const modelPart = [modelLabel, thinkingLabel].filter(Boolean).join(" / ");
+  const meta = [typeLabel && typeLabel !== label ? typeLabel : "", modelPart]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    label,
+    meta: meta || undefined,
+    modelLabel: modelLabel || undefined,
+    tokens,
+  };
 }
 
 function SubagentRow({
   theme,
   status,
-  label,
+  title,
   meta,
+  createdAt,
+  updatedAt,
+  tokens,
+  contextPct,
   onPress,
 }: {
   theme: PanelTheme;
   status: string;
-  label: string;
+  title: string;
   meta?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  tokens?: number | null;
+  contextPct?: number | null;
   onPress: () => void;
 }) {
+  const active = isSubagentActive(status);
+  const now = useSubagentNow(active);
+  const titleHoverRef = useHoverTitleRef(title);
+  const created = timestampOf(createdAt);
+  const updated = timestampOf(updatedAt);
+  const durationMs = active
+    ? created > 0
+      ? Math.max(0, now - created)
+      : null
+    : created > 0 && updated > 0
+      ? Math.max(0, updated - created)
+      : null;
+  const durationText = durationMs !== null ? formatElapsedDuration(durationMs) : null;
+  const tone = subagentStatusTone(status, theme);
+  const tokenText = typeof tokens === "number" && tokens > 0 ? formatTokens(tokens) : null;
+  const pctText = typeof contextPct === "number" ? `${contextPct}%` : null;
+  const durationColor = active
+    ? subagentRunningColor(theme)
+    : status === "failed" || status === "error"
+      ? theme.colors.statusDanger
+      : status === "canceled"
+        ? theme.colors.foregroundMuted
+        : theme.colors.statusSuccess;
+  const showSecondLine = Boolean(meta) || (!active && durationText !== null);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`打开子智能体 ${label}`}
+      accessibilityLabel={`打开子智能体 ${title}`}
       onPress={onPress}
       style={{
         flexDirection: "row",
         alignItems: "flex-start",
-        gap: 6,
-        paddingVertical: 4,
-        paddingHorizontal: 6,
+        gap: 8,
+        paddingVertical: 5,
+        paddingHorizontal: 4,
         borderRadius: 6,
       }}
     >
       <View style={{ marginTop: 1 }}>
-        <SubagentStatusDot status={status} theme={theme} />
+        <SubagentStatusIcon status={status} theme={theme} />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12 }}>
-          {label}
-        </Text>
-        {meta ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Text
+            ref={titleHoverRef}
             numberOfLines={1}
-            style={{ marginTop: 1, color: theme.colors.foregroundMuted, fontSize: 10 }}
+            style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 13 }}
           >
-            {meta}
+            {title}
           </Text>
+          {active ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
+              {durationText ? (
+                <Text style={{ color: tone, fontSize: 11 }}>{durationText}</Text>
+              ) : null}
+              {pctText ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {pctText}
+                </Text>
+              ) : null}
+              {tokenText ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {tokenText}
+                </Text>
+              ) : null}
+            </View>
+          ) : tokenText ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, flexShrink: 0 }}>
+              {tokenText}
+            </Text>
+          ) : null}
+        </View>
+        {showSecondLine ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1 }}>
+            {meta ? (
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, minWidth: 0, color: theme.colors.foregroundMuted, fontSize: 11 }}
+              >
+                {meta}
+              </Text>
+            ) : (
+              <View style={{ flex: 1 }} />
+            )}
+            {!active && durationText ? (
+              <Text style={{ color: durationColor, fontSize: 11, flexShrink: 0 }}>
+                {durationText}
+              </Text>
+            ) : null}
+          </View>
         ) : null}
       </View>
     </Pressable>
@@ -915,41 +1103,18 @@ function ChildAgentRow({
   theme: PanelTheme;
   onPress: () => void;
 }) {
-  const paseo = usePaseo();
   const child = useAgent(reference, (item) => ({
     title: item.title,
     provider: item.provider,
     model: item.model,
     thinkingOptionId: item.thinkingOptionId,
     status: item.status,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    lastUsage: item.lastUsage,
   }));
   const provider = child?.provider ?? null;
-  const modelsQuery = useQuery({
-    queryKey: ["enhanced-search", "provider-models", provider],
-    enabled: provider !== null,
-    queryFn: async () => {
-      if (!provider) return [];
-      try {
-        const result = await paseo.providers.listModels(
-          provider as Parameters<typeof paseo.providers.listModels>[0],
-        );
-        return (result.models ?? []).map((model) => ({
-          id: model.id,
-          label: model.label,
-          aliases: model.aliases ?? [],
-          defaultThinkingOptionId: model.defaultThinkingOptionId ?? null,
-          thinkingOptions: (model.thinkingOptions ?? []).map((option) => ({
-            id: option.id,
-            label: option.label,
-          })),
-        }));
-      } catch {
-        return [];
-      }
-    },
-    staleTime: 5 * 60_000,
-    retry: false,
-  });
+  const modelsQuery = useProviderModels(provider);
   if (!child) return null;
   const models = modelsQuery.data ?? [];
   const modelId = child.model?.trim() ?? "";
@@ -963,28 +1128,61 @@ function ChildAgentRow({
     ? matchedModel?.thinkingOptions.find((option) => option.id === thinkingId)?.label?.trim() ||
       formatThinkingLabel(thinkingId)
     : "";
-  const meta = [modelLabel, thinkingLabel].filter(Boolean).join(" · ");
-  const label = child.title?.trim() || child.provider;
+  const usage = child.lastUsage;
+  const contextUsed =
+    typeof usage?.contextWindowUsedTokens === "number" ? usage.contextWindowUsedTokens : null;
+  const contextMax =
+    typeof usage?.contextWindowMaxTokens === "number" ? usage.contextWindowMaxTokens : null;
+  const contextPct =
+    contextUsed !== null && contextMax !== null && contextMax > 0
+      ? Math.round((contextUsed / contextMax) * 100)
+      : null;
+  const meta = [modelLabel, thinkingLabel].filter(Boolean).join(" / ");
+  const title = child.title?.trim() || child.provider;
   return (
     <SubagentRow
       theme={theme}
       status={child.status}
-      label={label}
+      title={title}
       meta={meta || null}
+      createdAt={child.createdAt}
+      updatedAt={child.updatedAt}
+      tokens={contextUsed}
+      contextPct={contextPct}
       onPress={onPress}
     />
   );
 }
 
-const ACTIVE_SUBAGENT_STATUSES: Record<string, true> = {
-  running: true,
-  in_progress: true,
-  initializing: true,
-  starting: true,
-  needs_input: true,
-  waiting: true,
-  pending: true,
-};
+function ProviderSubagentRow({
+  theme,
+  entry,
+  onPress,
+}: {
+  theme: PanelTheme;
+  entry: SubagentEntry;
+  onPress: () => void;
+}) {
+  const modelsQuery = useProviderModels(entry.provider ?? null);
+  const contextMax = modelContextWindow(modelsQuery.data ?? [], entry.modelLabel);
+  const contextPct =
+    entry.tokens !== undefined && contextMax !== null && contextMax > 0
+      ? Math.round((entry.tokens / contextMax) * 100)
+      : null;
+  return (
+    <SubagentRow
+      theme={theme}
+      status={entry.status}
+      title={entry.title}
+      meta={entry.meta}
+      createdAt={entry.createdAt}
+      updatedAt={entry.updatedAt}
+      tokens={entry.tokens ?? null}
+      contextPct={contextPct}
+      onPress={onPress}
+    />
+  );
+}
 
 function timestampOf(value: string | null | undefined): number {
   if (!value) return 0;
@@ -998,14 +1196,17 @@ interface SubagentEntry {
   title: string;
   meta?: string;
   status: string;
+  createdAt?: string | null;
   updatedAt: string;
+  tokens?: number;
+  provider?: string;
+  modelLabel?: string;
   reference?: AgentRef;
 }
 
 function compareSubagents(left: SubagentEntry, right: SubagentEntry): number {
   const activeDiff =
-    Number(ACTIVE_SUBAGENT_STATUSES[right.status] === true) -
-    Number(ACTIVE_SUBAGENT_STATUSES[left.status] === true);
+    Number(isSubagentActive(right.status)) - Number(isSubagentActive(left.status));
   if (activeDiff !== 0) return activeDiff;
   return timestampOf(right.updatedAt) - timestampOf(left.updatedAt);
 }
@@ -1038,9 +1239,13 @@ function SubagentsCard({
           const presentation = providerSubagentPresentation(subagent);
           return {
             id: subagent.id,
+            provider: subagent.provider,
             title: presentation.label,
             meta: presentation.meta,
+            modelLabel: presentation.modelLabel,
+            tokens: presentation.tokens,
             status: subagent.status,
+            createdAt: subagent.createdAt,
             updatedAt: subagent.updatedAt,
           };
         });
@@ -1083,9 +1288,13 @@ function SubagentsCard({
       (subagent): SubagentEntry => ({
         kind: "provider",
         id: subagent.id,
+        provider: subagent.provider,
         title: subagent.title,
         meta: subagent.meta,
+        modelLabel: subagent.modelLabel,
+        tokens: subagent.tokens,
         status: subagent.status,
+        createdAt: subagent.createdAt,
         updatedAt: subagent.updatedAt,
       }),
     ),
@@ -1112,6 +1321,7 @@ function SubagentsCard({
     );
   }
   const total = entries.length;
+  const activeCount = entries.filter((entry) => isSubagentActive(entry.status)).length;
   const openProvider = (subagentId: string) => {
     workspaceLayout.open(
       { panelId: "paseo/subagent", params: { parentAgentId: agentId, subagentId } },
@@ -1124,8 +1334,37 @@ function SubagentsCard({
       { placement: { type: "focused" } },
     );
   };
+  const openFirst = () => {
+    const first = visible[0] ?? entries[0];
+    if (!first) return;
+    if (first.kind === "provider") openProvider(first.id);
+    else openChild(first.id);
+  };
   return (
-    <Card theme={theme} title={total > 0 ? `子智能体 · ${total}` : "子智能体"}>
+    <Card
+      theme={theme}
+      title="子智能体"
+      afterTitle={
+        total > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="在主画布中打开子智能体"
+            onPress={openFirst}
+            hitSlop={6}
+            style={{ padding: 2, borderRadius: 5 }}
+          >
+            <Icon name="ExternalLink" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : undefined
+      }
+      trailing={
+        total > 0 ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            {activeCount}/{total}
+          </Text>
+        ) : undefined
+      }
+    >
       {total === 0 ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           当前会话没有子智能体
@@ -1133,12 +1372,10 @@ function SubagentsCard({
       ) : null}
       {visible.map((entry) =>
         entry.kind === "provider" ? (
-          <SubagentRow
+          <ProviderSubagentRow
             key={`provider:${entry.id}`}
             theme={theme}
-            status={entry.status}
-            label={entry.title}
-            meta={entry.meta}
+            entry={entry}
             onPress={() => openProvider(entry.id)}
           />
         ) : entry.reference ? (
@@ -1291,13 +1528,40 @@ function McpSwitch({
   );
 }
 
-function McpCard({ theme, provider }: { theme: PanelTheme; provider: string | null }) {
+function McpCard({ theme }: { theme: PanelTheme }) {
+  const paseo = usePaseo();
   const [snapshot, setSnapshot] = useState<McpSnapshot | null>(null);
   const [pending, setPending] = useState<readonly string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const listMcp = useRpc(mcpListRpc);
   const setEnabledRpc = useRpc(mcpSetEnabledRpc);
   const subscription = useSubscription(mcpWatchSubscription, {}, (event) => setSnapshot(event));
+  const runningAgentsQuery = useQuery({
+    queryKey: ["enhanced-search", "mcp-running-agents"],
+    queryFn: async () => {
+      try {
+        const result = await paseo.agents.list({
+          filter: {
+            statuses: ["running"],
+            includeBackground: false,
+            includeArchived: false,
+            includeInternal: false,
+          },
+          page: { limit: 200 },
+        });
+        return result.entries.map((entry) => ({
+          provider: entry.agent.provider,
+          createdAt: entry.agent.createdAt,
+          metadata: entry.agent.metadata ?? null,
+        }));
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 1_500,
+    refetchInterval: 2_000,
+    retry: false,
+  });
   const { spinning, trigger } = useRefreshSpin();
   const refresh = () => {
     trigger(async () => {
@@ -1306,19 +1570,8 @@ function McpCard({ theme, provider }: { theme: PanelTheme; provider: string | nu
     });
   };
   const servers = snapshot?.servers ?? [];
-  const visibleServers = (() => {
-    if (!provider) return [];
-    const seen = new Set<string>();
-    const result: McpServer[] = [];
-    for (const server of servers) {
-      if (server.provider !== provider || seen.has(server.name)) continue;
-      seen.add(server.name);
-      result.push(server);
-    }
-    return result;
-  })();
-  const enabledCount = visibleServers.filter((server) => server.enabled).length;
-  const sortedServers = [...visibleServers].sort(
+  const enabledCount = servers.filter((server) => server.enabled).length;
+  const sortedServers = [...servers].sort(
     (left, right) => Number(right.enabled) - Number(left.enabled),
   );
   const {
@@ -1328,15 +1581,25 @@ function McpCard({ theme, provider }: { theme: PanelTheme; provider: string | nu
     overflow,
     toggle: toggleExpand,
   } = useExpandable(sortedServers);
+  const waitingProviders = new Set<string>();
+  if (snapshot) {
+    for (const agent of runningAgentsQuery.data ?? []) {
+      if (!snapshot.supportedProviders.includes(agent.provider)) continue;
+      const state = mcpSessionSyncState({
+        provider: agent.provider,
+        revision: snapshot.revisions[agent.provider] ?? null,
+        changedAt: snapshot.changedAt[agent.provider] ?? null,
+        createdAt: agent.createdAt,
+        metadata: agent.metadata,
+      });
+      if (state === "stale") waitingProviders.add(agent.provider);
+    }
+  }
   const toggle = (server: McpServer) => {
     if (pending.includes(server.name)) return;
     setError(null);
     setPending((current) => [...current, server.name]);
-    void setEnabledRpc({
-      provider: server.provider,
-      name: server.name,
-      enabled: !server.enabled,
-    })
+    void setEnabledRpc({ name: server.name, enabled: !server.enabled })
       .then((next) => {
         setSnapshot(next);
       })
@@ -1347,14 +1610,11 @@ function McpCard({ theme, provider }: { theme: PanelTheme; provider: string | nu
         setPending((current) => current.filter((name) => name !== server.name));
       });
   };
+  const fileErrors = (snapshot?.files ?? []).filter((file) => file.error !== null);
   return (
     <Card
       theme={theme}
-      title={
-        visibleServers.length > 0
-          ? `MCP · ${enabledCount}/${visibleServers.length}`
-          : "MCP"
-      }
+      title={servers.length > 0 ? `MCP · ${enabledCount}/${servers.length}` : "MCP"}
       trailing={
         <IconButton
           theme={theme}
@@ -1373,45 +1633,68 @@ function McpCard({ theme, provider }: { theme: PanelTheme; provider: string | nu
       {error ? (
         <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>
       ) : null}
-      {!provider ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          当前没有聚焦的会话
-        </Text>
-      ) : !snapshot ? (
+      {!snapshot ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>扫描 MCP 配置…</Text>
-      ) : visibleServers.length === 0 ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          {provider} 没有配置 MCP 服务
-        </Text>
       ) : (
-        visible.map((server) => (
-          <View
-            key={`${server.provider}:${server.name}`}
-            style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 2 }}
-          >
-            <McpSwitch
-              theme={theme}
-              enabled={server.enabled}
-              disabled={pending.includes(server.name)}
-              label={`${server.enabled ? "禁用" : "启用"} MCP 服务 ${server.name}`}
-              onPress={() => toggle(server)}
-            />
+        <>
+          {fileErrors.map((file) => (
             <Text
-              numberOfLines={1}
-              style={{
-                flex: 1,
-                color: server.enabled ? theme.colors.foreground : theme.colors.foregroundMuted,
-                fontSize: 12,
-              }}
+              key={`${file.provider}:${file.path}`}
+              style={{ color: theme.colors.statusDanger, fontSize: 12 }}
             >
-              {server.name}
+              {file.provider} 配置解析失败：{file.error}
             </Text>
-          </View>
-        ))
+          ))}
+          {servers.length === 0 && fileErrors.length === 0 ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              没有配置 MCP 服务
+            </Text>
+          ) : null}
+          {visible.map((server) => {
+            const waiting = server.providers.some(
+              (provider) =>
+                waitingProviders.has(provider) &&
+                (snapshot.pendingChanges[provider] ?? []).includes(server.name),
+            );
+            return (
+              <View
+                key={server.name}
+                style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 2 }}
+              >
+                <McpSwitch
+                  theme={theme}
+                  enabled={server.enabled}
+                  disabled={pending.includes(server.name)}
+                  label={`${server.enabled ? "禁用" : "启用"} MCP 服务 ${server.name}`}
+                  onPress={() => toggle(server)}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    color: server.enabled ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: 12,
+                  }}
+                >
+                  {server.name}
+                </Text>
+                {waiting ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ flexShrink: 0, color: theme.colors.statusWarning, fontSize: 10 }}
+                  >
+                    {server.enabled ? "已开启，等待生成结束后生效" : "已关闭，等待生成结束后生效"}
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })}
+          {overflow ? (
+            <ExpandToggle theme={theme} expanded={expanded} hidden={hidden} onPress={toggleExpand} />
+          ) : null}
+        </>
       )}
-      {overflow ? (
-        <ExpandToggle theme={theme} expanded={expanded} hidden={hidden} onPress={toggleExpand} />
-      ) : null}
     </Card>
   );
 }
@@ -1473,7 +1756,7 @@ export function InspectorContent({
       {cards.todos ? (
         <TodoCard theme={theme} agentId={agentId} agentRunning={agentRunning} />
       ) : null}
-      {cards.mcp ? <McpCard theme={theme} provider={agent?.provider ?? null} /> : null}
+      {cards.mcp ? <McpCard theme={theme} /> : null}
     </ScrollView>
   );
 }

@@ -2,6 +2,8 @@ import { Pressable, Text, View, type StyleProp, type TextStyle } from "react-nat
 import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { requestMessageJump } from "./jump";
+import { useHoverTitleRef } from "./hover-title";
+import { COMPACT_LIST_BOTTOM_PADDING } from "./layout";
 import type {
   AgentHit,
   ConversationHit,
@@ -18,14 +20,17 @@ function HighlightedText({
   theme,
   style,
   numberOfLines,
+  tooltip,
 }: {
   segments: TextSegment[];
   theme: SidebarTheme;
   style?: StyleProp<TextStyle>;
   numberOfLines?: number;
+  tooltip?: string;
 }) {
+  const titleHoverRef = useHoverTitleRef(tooltip ?? null);
   return (
-    <Text style={style} numberOfLines={numberOfLines}>
+    <Text ref={titleHoverRef} style={style} numberOfLines={numberOfLines}>
       {segments.map((segment, index) =>
         segment.match ? (
           <Text key={index} style={{ color: theme.colors.accent, fontWeight: "600" }}>
@@ -39,18 +44,20 @@ function HighlightedText({
   );
 }
 
-function ArchivedBadge({ theme }: { theme: SidebarTheme }) {
+function ArchivedBadge({ theme, compact }: { theme: SidebarTheme; compact?: boolean }) {
   return (
     <View
       style={{
         borderWidth: 1,
         borderColor: theme.colors.border,
         borderRadius: 4,
-        paddingHorizontal: 4,
-        paddingVertical: 1,
+        paddingHorizontal: compact ? 5 : 4,
+        paddingVertical: compact ? 2 : 1,
       }}
     >
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>已归档</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: compact ? 11 : 10 }}>
+        已归档
+      </Text>
     </View>
   );
 }
@@ -58,10 +65,12 @@ function ArchivedBadge({ theme }: { theme: SidebarTheme }) {
 function Section({
   title,
   theme,
+  compact,
   children,
 }: {
   title: string;
   theme: SidebarTheme;
+  compact?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -70,10 +79,10 @@ function Section({
         accessibilityRole="header"
         style={{
           color: theme.colors.foregroundMuted,
-          fontSize: 11,
+          fontSize: compact ? 13 : 11,
           paddingHorizontal: 12,
-          paddingTop: 12,
-          paddingBottom: 4,
+          paddingTop: compact ? 14 : 12,
+          paddingBottom: compact ? 6 : 4,
         }}
       >
         {title}
@@ -93,26 +102,42 @@ function WorkspaceResultRow({
   view: PluginSidebarViewProps;
 }) {
   const { theme } = view;
+  const compact = view.layout.compact;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`打开工作区 ${hit.title}`}
       onPress={() => view.navigation.openWorkspace(hit.ref)}
-      style={{ minHeight: 28, paddingHorizontal: 12, paddingVertical: 4, justifyContent: "center" }}
+      style={{
+        minHeight: compact ? 44 : 28,
+        paddingHorizontal: 12,
+        paddingVertical: compact ? 8 : 4,
+        justifyContent: "center",
+      }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 8 : 6 }}>
         <HighlightedText
           segments={highlightSegments(hit.title, query)}
           theme={theme}
           numberOfLines={1}
-          style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, lineHeight: 16 }}
+          tooltip={hit.title}
+          style={{
+            flex: 1,
+            color: theme.colors.foreground,
+            fontSize: compact ? 14 : 12,
+            lineHeight: compact ? 20 : 16,
+          }}
         />
-        {hit.archived ? <ArchivedBadge theme={theme} /> : null}
+        {hit.archived ? <ArchivedBadge theme={theme} compact={compact} /> : null}
       </View>
       {hit.subtitle ? (
         <Text
           numberOfLines={1}
-          style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: compact ? 12 : 11,
+            lineHeight: compact ? 17 : 15,
+          }}
         >
           {hit.subtitle}
         </Text>
@@ -131,26 +156,42 @@ function AgentResultRow({
   view: PluginSidebarViewProps;
 }) {
   const { theme } = view;
+  const compact = view.layout.compact;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`打开对话 ${hit.title}`}
       onPress={() => view.navigation.openAgent(hit.ref)}
-      style={{ minHeight: 28, paddingHorizontal: 12, paddingVertical: 4, justifyContent: "center" }}
+      style={{
+        minHeight: compact ? 44 : 28,
+        paddingHorizontal: 12,
+        paddingVertical: compact ? 8 : 4,
+        justifyContent: "center",
+      }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 8 : 6 }}>
         <HighlightedText
           segments={highlightSegments(hit.title, query)}
           theme={theme}
           numberOfLines={1}
-          style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, lineHeight: 16 }}
+          tooltip={hit.title}
+          style={{
+            flex: 1,
+            color: theme.colors.foreground,
+            fontSize: compact ? 14 : 12,
+            lineHeight: compact ? 20 : 16,
+          }}
         />
-        {hit.archived ? <ArchivedBadge theme={theme} /> : null}
+        {hit.archived ? <ArchivedBadge theme={theme} compact={compact} /> : null}
       </View>
       {hit.subtitle ? (
         <Text
           numberOfLines={1}
-          style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: compact ? 12 : 11,
+            lineHeight: compact ? 17 : 15,
+          }}
         >
           {hit.subtitle}
         </Text>
@@ -169,7 +210,9 @@ function ConversationResult({
   view: PluginSidebarViewProps;
 }) {
   const { theme } = view;
+  const compact = view.layout.compact;
   const open = () => view.navigation.openAgent(hit.ref);
+  const titleHoverRef = useHoverTitleRef(hit.title);
   const jumpTo = (snippet: SnippetHit) => {
     requestMessageJump({
       agentId: hit.agentId,
@@ -186,27 +229,28 @@ function ConversationResult({
   };
   const shownMatches = hit.snippets.reduce((sum, snippet) => sum + snippet.count, 0);
   return (
-    <View style={{ marginBottom: 4 }}>
+    <View style={{ marginBottom: compact ? 6 : 4 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`打开对话 ${hit.title}`}
         onPress={openGroup}
         style={{
-          minHeight: 28,
+          minHeight: compact ? 44 : 28,
           paddingHorizontal: 12,
-          paddingVertical: 4,
+          paddingVertical: compact ? 8 : 4,
           flexDirection: "row",
           alignItems: "center",
-          gap: 6,
+          gap: compact ? 8 : 6,
         }}
       >
         <View style={{ flex: 1 }}>
           <Text
+            ref={titleHoverRef}
             numberOfLines={1}
             style={{
               color: theme.colors.foreground,
-              fontSize: 12,
-              lineHeight: 16,
+              fontSize: compact ? 14 : 12,
+              lineHeight: compact ? 20 : 16,
               fontWeight: "600",
             }}
           >
@@ -215,14 +259,20 @@ function ConversationResult({
           {hit.subtitle ? (
             <Text
               numberOfLines={1}
-              style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: compact ? 12 : 11,
+                lineHeight: compact ? 17 : 15,
+              }}
             >
               {hit.subtitle}
             </Text>
           ) : null}
         </View>
-        <Text style={{ color: theme.colors.accent, fontSize: 11 }}>{hit.totalMatches} 处</Text>
-        {hit.archived ? <ArchivedBadge theme={theme} /> : null}
+        <Text style={{ color: theme.colors.accent, fontSize: compact ? 13 : 11 }}>
+          {hit.totalMatches} 处
+        </Text>
+        {hit.archived ? <ArchivedBadge theme={theme} compact={compact} /> : null}
       </Pressable>
       {hit.snippets.map((snippet) => (
         <Pressable
@@ -230,11 +280,19 @@ function ConversationResult({
           accessibilityRole="button"
           accessibilityLabel={`打开对话 ${hit.title} 中的匹配消息`}
           onPress={() => jumpTo(snippet)}
-          style={{ paddingLeft: 20, paddingRight: 12, paddingVertical: 3 }}
+          style={{
+            paddingLeft: compact ? 22 : 20,
+            paddingRight: 12,
+            paddingVertical: compact ? 8 : 3,
+          }}
         >
           <Text
             numberOfLines={3}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: compact ? 13 : 11,
+              lineHeight: compact ? 19 : 15,
+            }}
           >
             <Text
               style={{
@@ -261,9 +319,19 @@ function ConversationResult({
           accessibilityRole="button"
           accessibilityLabel={`打开对话 ${hit.title} 查看匹配内容`}
           onPress={open}
-          style={{ paddingLeft: 20, paddingRight: 12, paddingVertical: 3 }}
+          style={{
+            paddingLeft: compact ? 22 : 20,
+            paddingRight: 12,
+            paddingVertical: compact ? 8 : 3,
+          }}
         >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: compact ? 13 : 11,
+              lineHeight: compact ? 19 : 15,
+            }}
+          >
             点击打开对话查看匹配内容
           </Text>
         </Pressable>
@@ -272,10 +340,10 @@ function ConversationResult({
         <Text
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 11,
-            paddingLeft: 20,
+            fontSize: compact ? 12 : 11,
+            paddingLeft: compact ? 22 : 20,
             paddingRight: 12,
-            paddingVertical: 2,
+            paddingVertical: compact ? 4 : 2,
           }}
         >
           还有 {hit.totalMatches - shownMatches} 处匹配
@@ -299,6 +367,7 @@ export function SearchResultsList({
   includeArchived: boolean;
 }) {
   const { theme } = view;
+  const compact = view.layout.compact;
   const contentMatches = results.conversations.reduce(
     (sum, item) => sum + item.totalMatches,
     0,
@@ -311,16 +380,18 @@ export function SearchResultsList({
     <ScrollView
       style={{ flex: 1 }}
       keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ paddingBottom: 16 }}
+      contentContainerStyle={{ paddingBottom: compact ? COMPACT_LIST_BOTTOM_PADDING : 16 }}
     >
       {empty ? (
-        <View style={{ padding: 16, alignItems: "center", gap: 4 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>未找到匹配结果</Text>
+        <View style={{ padding: compact ? 24 : 16, alignItems: "center", gap: 4 }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: compact ? 14 : 12 }}>
+            未找到匹配结果
+          </Text>
           <Text
             style={{
               color: theme.colors.foregroundMuted,
-              fontSize: 11,
-              lineHeight: 15,
+              fontSize: compact ? 13 : 11,
+              lineHeight: compact ? 19 : 15,
               textAlign: "center",
             }}
           >
@@ -331,14 +402,14 @@ export function SearchResultsList({
         </View>
       ) : null}
       {results.workspaces.length > 0 ? (
-        <Section title={`工作区 · ${results.workspaces.length}`} theme={theme}>
+        <Section title={`工作区 · ${results.workspaces.length}`} theme={theme} compact={compact}>
           {results.workspaces.map((hit) => (
             <WorkspaceResultRow key={hit.ref.key} hit={hit} query={query} view={view} />
           ))}
         </Section>
       ) : null}
       {results.agents.length > 0 ? (
-        <Section title={`对话标题 · ${results.agents.length}`} theme={theme}>
+        <Section title={`对话标题 · ${results.agents.length}`} theme={theme} compact={compact}>
           {results.agents.map((hit) => (
             <AgentResultRow key={hit.ref.key} hit={hit} query={query} view={view} />
           ))}
@@ -348,6 +419,7 @@ export function SearchResultsList({
         <Section
           title={`对话内容 · ${results.conversations.length} 个对话，${contentMatches} 处匹配`}
           theme={theme}
+          compact={compact}
         >
           {results.conversations.map((hit) => (
             <ConversationResult key={hit.ref.key} hit={hit} query={query} view={view} />
@@ -357,7 +429,7 @@ export function SearchResultsList({
       <Text
         style={{
           color: theme.colors.foregroundMuted,
-          fontSize: 11,
+          fontSize: compact ? 12 : 11,
           paddingHorizontal: 12,
           paddingTop: 10,
         }}
@@ -369,7 +441,7 @@ export function SearchResultsList({
         <Text
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 11,
+            fontSize: compact ? 12 : 11,
             paddingHorizontal: 12,
             paddingTop: 4,
           }}

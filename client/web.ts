@@ -1,3 +1,4 @@
+import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import type { MessageJumpRequest } from "./jump";
 
@@ -84,6 +85,28 @@ export function delay(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   setTimeout(resolve, ms);
   return promise;
+}
+
+type HoverTitleElement = {
+  setAttribute?: (name: string, value: string) => void;
+  removeAttribute?: (name: string) => void;
+};
+
+/**
+ * Sets the browser's native hover tooltip (`title`) on a rendered host element so a still-hovered
+ * truncated title reveals its full text. No-op outside the web runtime.
+ */
+export function setHoverTitle(target: unknown, text: string | null | undefined): void {
+  if (Platform.OS !== "web") return;
+  if (typeof target !== "object" || target === null) return;
+  const element = target as HoverTitleElement;
+  if (typeof element.setAttribute !== "function") return;
+  const value = text?.trim();
+  if (value) {
+    element.setAttribute("title", value);
+  } else {
+    element.removeAttribute?.("title");
+  }
 }
 
 function cssEscape(value: string): string {
@@ -228,6 +251,21 @@ export async function openNewWorkspaceScreen(): Promise<boolean> {
   launcher.click?.();
   await delay(120);
   return hasNewWorkspaceScreen(doc);
+}
+
+/**
+ * Opens Paseo's own New workspace screen through its internal link router. Works on every
+ * platform, including phones, where the DOM helpers above are unavailable. Internal links carry
+ * no route params, so the screen falls back to its default project; the user can switch it in the
+ * project picker.
+ */
+export async function openNewWorkspaceRoute(): Promise<boolean> {
+  try {
+    await openExternalUrl("paseo://new");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface NewWorkspaceRouteTarget {

@@ -24,15 +24,23 @@ import {
 import { Icon, ProjectIcon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { revealInFileManagerRpc } from "../shared/contracts";
 import { ArchiveFlowProvider, useArchiveFlow, type ArchiveTarget } from "./archive-flow";
+import { formatElapsedDuration } from "./duration";
+import { useHoverTitleRef } from "./hover-title";
+import { COMPACT_BOTTOM_OVERHANG, COMPACT_LIST_BOTTOM_PADDING } from "./layout";
 import { makeWorkspaceRef } from "./refs";
 import {
   navigateToNewWorkspace,
+  openNewWorkspaceRoute,
   openNewWorkspaceScreen,
   selectNewWorkspaceProject,
   subscribeEscapeKey,
   viewportSpaceBelow,
 } from "./web";
 import { useWorkspaceLabelCatalog } from "./workspace-labels";
+import {
+  useWorkspaceActivity,
+  type WorkspaceActivityBadge,
+} from "./workspace-activity";
 import {
   WorkspaceSelectionProvider,
   useWorkspaceSelection,
@@ -63,12 +71,9 @@ const STATUS_BUCKET_LABELS: Record<string, string> = {
   done: "已完成",
 };
 
-/** Official sidebar surface: light themes use the control surface, dark themes the base surface. */
-export function sidebarBackground(theme: SidebarTheme): string {
-  return theme.appearance === "dark" ? theme.colors.surface0 : theme.colors.surface2;
-}
-
+/** The plugin view is transparent so the host sidebar surface shows through everywhere. */
 interface SidebarMetrics {
+  compact: boolean;
   titleFontSize: number;
   sm: number;
   titleLine: number;
@@ -86,12 +91,33 @@ interface SidebarMetrics {
   sectionBottom: number;
 }
 
-function sidebarMetrics(theme: SidebarTheme): SidebarMetrics {
+function sidebarMetrics(theme: SidebarTheme, compact = false): SidebarMetrics {
   const base = theme.fontSize?.base ?? 14;
   const sm = theme.fontSize?.sm ?? 12;
   const scale = base / 14;
   const px = (value: number) => Math.round(value * scale);
+  if (compact) {
+    return {
+      compact,
+      titleFontSize: Math.max(13, base),
+      sm: Math.max(12, sm),
+      titleLine: Math.max(px(20), 20),
+      textLine: Math.max(px(18), 18),
+      metaLine: Math.max(px(16), 16),
+      rowPadding: Math.max(px(10), 10),
+      itemGap: Math.max(px(4), 4),
+      rowHeight: Math.max(px(44), 44),
+      groupFontSize: Math.max(14, base),
+      groupLineHeight: Math.max(px(22), 22),
+      groupHeight: Math.max(px(40), 40),
+      groupPadding: Math.max(px(10), 10),
+      sectionHeight: Math.max(px(32), 32),
+      sectionTop: Math.max(px(8), 8),
+      sectionBottom: Math.max(px(6), 6),
+    };
+  }
   return {
+    compact,
     titleFontSize: Math.max(11, base - 1),
     sm,
     titleLine: px(18),
@@ -236,7 +262,20 @@ function useArchivedConversationKeys(): ReadonlySet<string> {
   );
 }
 
-function StatusIndicator({ indicator, theme }: { indicator: string; theme: SidebarTheme }) {
+/**
+ * Left-hand status marker: a spinner while the session is running, a dot for a finished session
+ * waiting to be viewed, and a red question mark for problem states that need the user's input.
+ * Other statuses have no left-hand marker.
+ */
+function StatusIndicator({
+  indicator,
+  completed,
+  theme,
+}: {
+  indicator: string;
+  completed: boolean;
+  theme: SidebarTheme;
+}) {
   if (indicator === "running") {
     return (
       <ActivityIndicator
@@ -246,37 +285,85 @@ function StatusIndicator({ indicator, theme }: { indicator: string; theme: Sideb
       />
     );
   }
-  if (indicator === "waiting") {
+  if (indicator === "failed" || indicator === "needs_input") {
+    return <Icon name="CircleHelp" size={14} color={theme.colors.statusDanger} />;
+  }
+  if (completed) {
     return (
       <View
         style={{
-          width: 9,
-          height: 9,
-          borderRadius: 4.5,
-          borderWidth: 1.5,
-          borderColor: theme.colors.accent,
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: theme.colors.statusSuccess,
         }}
       />
     );
   }
-  const color =
-    indicator === "failed"
-      ? theme.colors.statusDanger
-      : indicator === "needs_input"
-        ? theme.colors.statusWarning
-        : indicator === "attention"
-          ? theme.colors.statusSuccess
-          : theme.colors.foregroundMuted;
+  return null;
+}
+
+/** Paseo's running-status blue, adapted to the active appearance. */
+function runningBadgeColor(theme: SidebarTheme): string {
+  return theme.appearance === "dark" ? "#5caaf6" : "#268ae0";
+}
+
+/** Current time, refreshed once per second while `active` so running durations tick live. */
+function useElapsedNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const update = () => setNow(Date.now());
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return active ? Math.max(now, Date.now()) : now;
+}
+
+function WorkspaceRunBadge({
+  badge,
+  theme,
+  metrics,
+}: {
+  badge: WorkspaceActivityBadge;
+  theme: SidebarTheme;
+  metrics: SidebarMetrics;
+}) {
+  const running = badge.kind === "running";
+  const now = useElapsedNow(running);
+  const elapsedMs =
+    badge.kind === "running" ? Math.max(0, now - badge.startedAt) : badge.durationMs;
+  const text = formatElapsedDuration(elapsedMs);
+  const color = running ? runningBadgeColor(theme) : theme.colors.statusSuccess;
   return (
     <View
       style={{
-        width: 6,
-        height: 6,
-        borderRadius: 3,
-        backgroundColor: color,
-        opacity: indicator === "done" ? 0.35 : 1,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 3,
+        height: metrics.titleLine,
+        flexShrink: 0,
       }}
-    />
+    >
+      <Icon
+        name={running ? "Circle" : "CircleCheck"}
+        size={metrics.compact ? 15 : 12}
+        color={color}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          color,
+          fontSize: metrics.sm,
+          lineHeight: metrics.titleLine,
+          fontWeight: "400",
+          flexShrink: 0,
+        }}
+      >
+        {text}
+      </Text>
+    </View>
   );
 }
 
@@ -313,11 +400,13 @@ function RowActionButton({
   theme,
   name,
   label,
+  compact,
   onPress,
 }: {
   theme: SidebarTheme;
   name: "Archive" | "EllipsisVertical";
   label: string;
+  compact?: boolean;
   onPress: () => void;
 }) {
   return (
@@ -325,10 +414,10 @@ function RowActionButton({
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={onPress}
-      hitSlop={4}
-      style={{ padding: 3, borderRadius: 5 }}
+      hitSlop={compact ? 8 : 4}
+      style={{ padding: compact ? 7 : 3, borderRadius: compact ? 8 : 5 }}
     >
-      <Icon name={name} size={14} color={theme.colors.foregroundMuted} />
+      <Icon name={name} size={compact ? 17 : 14} color={theme.colors.foregroundMuted} />
     </Pressable>
   );
 }
@@ -336,6 +425,7 @@ function RowActionButton({
 const ESTIMATED_MENU_HEIGHT = 300;
 /** Space kept free on the title line while the hover actions are visible. */
 const TITLE_ACTION_RESERVE = 40;
+const COMPACT_TITLE_ACTION_RESERVE = 58;
 /**
  * React Native Web gives every View `position: relative; z-index: 0`, which makes each row and
  * group its own stacking context. While a row menu is open, the row and the container holding
@@ -347,6 +437,7 @@ const ROW_MENU_ANCESTOR_Z_INDEX = 50;
 interface RowMenuLayer {
   openKey: string | null;
   setOpenKey: (key: string | null) => void;
+  compact: boolean;
 }
 
 const RowMenuLayerContext = createContext<RowMenuLayer | null>(null);
@@ -394,6 +485,7 @@ function MenuRow({
   onPress: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const compact = useRowMenuLayer().compact;
   return (
     <Pressable
       accessibilityRole="button"
@@ -408,15 +500,28 @@ function MenuRow({
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 8,
-        paddingVertical: 6,
-        borderRadius: 6,
+        gap: compact ? 10 : 8,
+        paddingHorizontal: compact ? 10 : 8,
+        paddingVertical: compact ? 10 : 6,
+        borderRadius: compact ? 8 : 6,
         backgroundColor: hovered ? menuHoverBackground(theme) : undefined,
       }}
     >
-      {icon ? <Icon name={icon} size={14} color={theme.colors.foregroundMuted} /> : null}
-      <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 12 }}>
+      {icon ? (
+        <Icon
+          name={icon}
+          size={compact ? 16 : 14}
+          color={theme.colors.foregroundMuted}
+        />
+      ) : null}
+      <Text
+        numberOfLines={1}
+        style={{
+          flex: 1,
+          color: theme.colors.foreground,
+          fontSize: compact ? 14 : 12,
+        }}
+      >
         {label}
       </Text>
       {trailing}
@@ -436,6 +541,7 @@ function LabelMenuRow({
   onPress: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const compact = useRowMenuLayer().compact;
   return (
     <Pressable
       accessibilityRole="button"
@@ -450,17 +556,26 @@ function LabelMenuRow({
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 8,
-        paddingVertical: 5,
-        borderRadius: 6,
+        gap: compact ? 10 : 8,
+        paddingHorizontal: compact ? 10 : 8,
+        paddingVertical: compact ? 9 : 5,
+        borderRadius: compact ? 8 : 6,
         backgroundColor: hovered ? menuHoverBackground(theme) : undefined,
       }}
     >
-      <View style={{ width: 14, alignItems: "center", justifyContent: "center" }}>
-        {assigned ? <Icon name="Check" size={13} color={theme.colors.accent} /> : null}
+      <View style={{ width: compact ? 16 : 14, alignItems: "center", justifyContent: "center" }}>
+        {assigned ? (
+          <Icon name="Check" size={compact ? 15 : 13} color={theme.colors.accent} />
+        ) : null}
       </View>
-      <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 12 }}>
+      <Text
+        numberOfLines={1}
+        style={{
+          flex: 1,
+          color: theme.colors.foreground,
+          fontSize: compact ? 14 : 12,
+        }}
+      >
         {name}
       </Text>
     </Pressable>
@@ -477,6 +592,7 @@ function MenuPlusButton({
   onPress: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const compact = useRowMenuLayer().compact;
   return (
     <Pressable
       accessibilityRole="button"
@@ -490,13 +606,13 @@ function MenuPlusButton({
         if (isHoverPointer(event)) setHovered(false);
       }}
       style={{
-        padding: 4,
-        borderRadius: 6,
+        padding: compact ? 8 : 4,
+        borderRadius: compact ? 8 : 6,
         opacity: disabled ? 0.4 : 1,
         backgroundColor: hovered && !disabled ? menuHoverBackground(theme) : undefined,
       }}
     >
-      <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
+      <Icon name="Plus" size={compact ? 16 : 14} color={theme.colors.foregroundMuted} />
     </Pressable>
   );
 }
@@ -535,16 +651,19 @@ function WorkspaceRow({
   const selection = useWorkspaceSelection();
   const menuLayer = useRowMenuLayer();
   const setOpenMenuKey = menuLayer.setOpenKey;
+  const activity = useWorkspaceActivity(reference.key);
   const revealInFileManager = useRpc(revealInFileManagerRpc);
   const workspace = useWorkspace(reference, (item) => ({
     title: item.title ?? item.name,
     indicator: item.indicator,
+    status: item.status,
     labels: item.labels,
     statusEnteredAt: item.statusEnteredAt,
     pinnedAt: item.pinnedAt,
     branch: item.branch,
     directory: item.directory,
   }));
+  const titleHoverRef = useHoverTitleRef(workspace?.title ?? null);
   const [hovered, setHovered] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuUp, setMenuUp] = useState(false);
@@ -577,8 +696,21 @@ function WorkspaceRow({
   const active = view.active.workspace?.key === reference.key;
   const selecting = selection.state.active;
   const selected = selecting && selection.state.selected.has(reference.key);
-  const trailing = formatCompactTimeAgo(workspace.statusEnteredAt);
-  const showActions = !selecting && !renaming && (hovered || menuOpen);
+  // The tracker records the run start as soon as it observes the running snapshot; fall back to
+  // the host's running bucket entry time for the first frames after mount (only trust it when the
+  // host status itself is running; client-side activity can show running before the host bucket
+  // updates and would carry the previous turn's timestamp).
+  const fallbackStartedAt =
+    workspace.status === "running"
+      ? timestamp(workspace.statusEnteredAt) || Date.now()
+      : Date.now();
+  const runBadge: WorkspaceActivityBadge | null =
+    activity ??
+    (workspace.indicator === "running"
+      ? { kind: "running", startedAt: fallbackStartedAt }
+      : null);
+  const relativeTime = formatCompactTimeAgo(workspace.statusEnteredAt);
+  const showActions = !selecting && !renaming && (hovered || menuOpen || metrics.compact);
 
   const closeMenu = () => {
     setMenuOpen(false);
@@ -591,7 +723,8 @@ function WorkspaceRow({
       return;
     }
     const spaceBelow = viewportSpaceBelow(rowRef.current);
-    setMenuUp(spaceBelow !== null && spaceBelow < ESTIMATED_MENU_HEIGHT + 8);
+    const estimatedMenuHeight = metrics.compact ? 420 : ESTIMATED_MENU_HEIGHT;
+    setMenuUp(spaceBelow !== null && spaceBelow < estimatedMenuHeight + 8);
     setMenuView("main");
     setLabelDraft("");
     setMenuOpen(true);
@@ -751,7 +884,11 @@ function WorkspaceRow({
             {selecting ? (
               <SelectionCheckbox checked={selected} theme={theme} />
             ) : (
-              <StatusIndicator indicator={workspace.indicator} theme={theme} />
+              <StatusIndicator
+                indicator={workspace.indicator}
+                completed={activity?.kind === "completed"}
+                theme={theme}
+              />
             )}
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -761,7 +898,11 @@ function WorkspaceRow({
                 alignItems: "flex-start",
                 justifyContent: "space-between",
                 gap: 8,
-                paddingRight: showActions ? TITLE_ACTION_RESERVE : 0,
+                paddingRight: showActions
+                  ? metrics.compact
+                    ? COMPACT_TITLE_ACTION_RESERVE
+                    : TITLE_ACTION_RESERVE
+                  : 0,
               }}
             >
               {renaming ? (
@@ -788,6 +929,7 @@ function WorkspaceRow({
                 />
               ) : (
                 <Text
+                  ref={titleHoverRef}
                   numberOfLines={1}
                   style={{
                     flex: 1,
@@ -802,21 +944,25 @@ function WorkspaceRow({
                   {workspace.title}
                 </Text>
               )}
-              {!showActions && !renaming && !selecting && trailing ? (
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    height: metrics.titleLine,
-                    lineHeight: metrics.titleLine,
-                    color: theme.colors.foregroundMuted,
-                    opacity: 0.75,
-                    fontSize: metrics.sm,
-                    fontWeight: "400",
-                    flexShrink: 0,
-                  }}
-                >
-                  {trailing}
-                </Text>
+              {!renaming && !selecting ? (
+                runBadge ? (
+                  <WorkspaceRunBadge badge={runBadge} theme={theme} metrics={metrics} />
+                ) : relativeTime ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      height: metrics.titleLine,
+                      lineHeight: metrics.titleLine,
+                      color: theme.colors.foregroundMuted,
+                      opacity: 0.75,
+                      fontSize: metrics.sm,
+                      fontWeight: "400",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {relativeTime}
+                  </Text>
+                ) : null
               ) : null}
             </View>
             <LabelChips labels={workspace.labels} theme={theme} metrics={metrics} />
@@ -835,11 +981,18 @@ function WorkspaceRow({
             gap: 2,
           }}
         >
-          <RowActionButton theme={theme} name="Archive" label="归档工作区" onPress={archive} />
+          <RowActionButton
+            theme={theme}
+            name="Archive"
+            label="归档工作区"
+            compact={metrics.compact}
+            onPress={archive}
+          />
           <RowActionButton
             theme={theme}
             name="EllipsisVertical"
             label="更多操作"
+            compact={metrics.compact}
             onPress={toggleMenu}
           />
         </View>
@@ -851,8 +1004,8 @@ function WorkspaceRow({
             right: 6,
             ...(menuUp ? { bottom: rowHeight - 2 } : { top: metrics.rowHeight - 2 }),
             zIndex: 30,
-            width: 208,
-            padding: 4,
+            width: metrics.compact ? 232 : 208,
+            padding: metrics.compact ? 6 : 4,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: theme.colors.border,
@@ -875,10 +1028,10 @@ function WorkspaceRow({
               {labelsQuery.isPending ? (
                 <Text
                   style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
+                    paddingHorizontal: metrics.compact ? 10 : 8,
+                    paddingVertical: metrics.compact ? 10 : 6,
                     color: theme.colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: metrics.compact ? 13 : 11,
                   }}
                 >
                   加载中…
@@ -887,10 +1040,10 @@ function WorkspaceRow({
               {!labelsQuery.isPending && labelNames.length === 0 ? (
                 <Text
                   style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
+                    paddingHorizontal: metrics.compact ? 10 : 8,
+                    paddingVertical: metrics.compact ? 10 : 6,
                     color: theme.colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: metrics.compact ? 13 : 11,
                   }}
                 >
                   暂无标签
@@ -929,14 +1082,14 @@ function WorkspaceRow({
                   style={{
                     flex: 1,
                     minWidth: 0,
-                    paddingVertical: 4,
-                    paddingHorizontal: 6,
-                    borderRadius: 6,
+                    paddingVertical: metrics.compact ? 8 : 4,
+                    paddingHorizontal: metrics.compact ? 10 : 6,
+                    borderRadius: metrics.compact ? 8 : 6,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
                     backgroundColor: menuSurface,
                     color: theme.colors.foreground,
-                    fontSize: 12,
+                    fontSize: metrics.compact ? 16 : 12,
                   }}
                 />
                 <MenuPlusButton
@@ -1035,7 +1188,11 @@ function GroupRows({
           accessibilityRole="button"
           accessibilityLabel={expanded ? "收起会话列表" : `加载更多会话，还有 ${hidden} 个`}
           onPress={() => setExpanded((value) => !value)}
-          style={{ paddingVertical: 4, paddingLeft: 24, borderRadius: 6 }}
+          style={{
+            paddingVertical: metrics.compact ? 10 : 4,
+            paddingLeft: 32,
+            borderRadius: 6,
+          }}
         >
           <Text style={{ color: view.theme.colors.foregroundMuted, fontSize: metrics.sm }}>
             {expanded ? "收起" : `加载更多（还有 ${hidden} 个）`}
@@ -1060,6 +1217,7 @@ function GroupHeader({
   trailing?: (hovered: boolean) => React.ReactNode;
 }) {
   const [hovered, setHovered] = useState(false);
+  const titleHoverRef = useHoverTitleRef(title);
   return (
     <View
       onPointerEnter={(event) => {
@@ -1072,7 +1230,7 @@ function GroupHeader({
         position: "relative",
         minHeight: metrics.groupHeight,
         paddingLeft: 8,
-        paddingRight: 12,
+        paddingRight: trailing ? 8 : 12,
         marginBottom: metrics.itemGap,
         borderRadius: 8,
         justifyContent: "center",
@@ -1084,10 +1242,12 @@ function GroupHeader({
           alignItems: "center",
           gap: 8,
           minWidth: 0,
+          paddingRight: trailing ? (metrics.compact ? 36 : 28) : 0,
         }}
       >
         {icon}
         <Text
+          ref={titleHoverRef}
           numberOfLines={1}
           style={{
             color: theme.colors.foregroundMuted,
@@ -1172,10 +1332,10 @@ function GroupNewWorkspaceButton({
       onPress={start}
       disabled={busy}
       pointerEvents={interactive ? "auto" : "none"}
-      hitSlop={4}
+      hitSlop={metrics.compact ? 8 : 4}
       style={{
-        padding: 4,
-        borderRadius: 6,
+        padding: metrics.compact ? 8 : 4,
+        borderRadius: metrics.compact ? 8 : 6,
         opacity: interactive ? (busy ? 0.5 : 1) : 0,
       }}
     >
@@ -1186,7 +1346,11 @@ function GroupNewWorkspaceButton({
           style={{ transform: [{ scale: 0.6 }] }}
         />
       ) : (
-        <Icon name="Plus" size={metrics.groupFontSize + 2} color={theme.colors.foregroundMuted} />
+        <Icon
+          name="Plus"
+          size={metrics.compact ? 18 : metrics.groupFontSize + 2}
+          color={theme.colors.foregroundMuted}
+        />
       )}
     </Pressable>
   );
@@ -1213,7 +1377,16 @@ function ProjectNewWorkspaceButton({
       visible={visible}
       label="新建工作区"
       create={async () => {
-        // Open Paseo's New workspace screen with this project already selected.
+        // Open Paseo's New workspace screen with this project already selected. The plugin API
+        // navigates through the host router, so it behaves the same on desktop and phones.
+        if (projectSnapshot) {
+          try {
+            paseo.projects.ref(project).open();
+            return;
+          } catch {
+            // Project unavailable in host state: fall through to the web helpers below.
+          }
+        }
         if (
           projectSnapshot &&
           (await navigateToNewWorkspace({
@@ -1229,6 +1402,7 @@ function ProjectNewWorkspaceButton({
           await selectNewWorkspaceProject({ kind: "project", name: projectName });
           return;
         }
+        if (await openNewWorkspaceRoute()) return;
         const handle = await paseo.projects.ref(project).createWorkspace();
         view.navigation.openWorkspace(makeWorkspaceRef(project.hostId, handle.id));
       }}
@@ -1256,6 +1430,7 @@ function ChatNewWorkspaceButton({
       label="新建聊天工作区"
       create={async () => {
         // Match Paseo's own "聊天" + button: open the New workspace screen with no project.
+        // Desktop/web only: the DOM helpers below need a browser document.
         if (await navigateToNewWorkspace({ serverId: hostId, noProject: true })) return;
         if (await openNewWorkspaceScreen()) {
           await selectNewWorkspaceProject({ kind: "noProject" });
@@ -1312,117 +1487,21 @@ function SectionHeader({
   );
 }
 
-/**
- * Workspaces that finished a turn while the user was not looking at them (Paseo's "attention"
- * indicator), kept in the 已完成 section until the user views them and switches to another
- * workspace. Reading a workspace clears Paseo's attention flag right away, so membership is
- * tracked here instead of read straight from the indicator: a finished workspace stays in the
- * section while it is the active one and leaves once the active workspace moves on, when it
- * starts running again or fails, or when it is marked read elsewhere.
- *
- * The map value is the order in which entries joined the section (larger = newer), so rows keep
- * their place while the active workspace's timestamps change.
- */
-function useCompletedUnviewed(activeKey: string | null): ReadonlyMap<string, number> {
-  const indicatorGroups = useWorkspaces({
-    where: (item) => item.indicator === "attention" || item.indicator === "done",
-    orderBy: (a, b) => timestamp(a.statusEnteredAt) - timestamp(b.statusEnteredAt),
-    groupBy: (item) => item.indicator,
-  });
-  const [entries, setEntries] = useState<ReadonlyMap<string, number>>(() => new Map());
-  useEffect(() => {
-    const observedAt = Date.now();
-    setEntries((previous) => {
-      let changed = false;
-      let fresh = 0;
-      const next = new Map<string, number>();
-      for (const group of indicatorGroups) {
-        for (const reference of group.items) {
-          const active = reference.key === activeKey;
-          const keep =
-            group.key === "attention"
-              ? !active || previous.has(reference.key)
-              : active && previous.has(reference.key);
-          if (!keep) continue;
-          const existing = previous.get(reference.key);
-          if (existing !== undefined) {
-            next.set(reference.key, existing);
-          } else {
-            fresh += 1;
-            next.set(reference.key, observedAt + fresh / 1000);
-            changed = true;
-          }
-        }
-      }
-      if (!changed && next.size !== previous.size) changed = true;
-      if (!changed) {
-        for (const key of next.keys()) {
-          if (!previous.has(key)) {
-            changed = true;
-            break;
-          }
-        }
-      }
-      return changed ? next : previous;
-    });
-  }, [indicatorGroups, activeKey]);
-  return entries;
-}
-
-function CompletedSection({
-  view,
-  metrics,
-  preferences,
-  completed,
-  hidden,
-}: {
-  view: PluginSidebarViewProps;
-  metrics: SidebarMetrics;
-  preferences: UiPreferences;
-  completed: ReadonlyMap<string, number>;
-  hidden: ReadonlySet<string>;
-}) {
-  const workspaces = useWorkspaces({
-    where: (item) =>
-      completed.has(item.ref.key) && matchesPreferences(item, preferences, hidden),
-    orderBy: (a, b) =>
-      (completed.get(b.ref.key) ?? 0) - (completed.get(a.ref.key) ?? 0) ||
-      a.ref.key.localeCompare(b.ref.key),
-  });
-  const { openKey } = useRowMenuLayer();
-  if (workspaces.length === 0) return null;
-  const raised = openKey !== null && workspaces.some((reference) => reference.key === openKey);
-  return (
-    <GroupBlock
-      title="已完成"
-      raised={raised}
-      theme={view.theme}
-      metrics={metrics}
-      icon={<Icon name="CircleCheck" size={16} color={view.theme.colors.foregroundMuted} />}
-    >
-      <GroupRows items={workspaces} view={view} metrics={metrics} />
-    </GroupBlock>
-  );
-}
-
 function ChatGroup({
   view,
   metrics,
   preferences,
-  completed,
   hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
-  completed: ReadonlyMap<string, number>;
   hidden: ReadonlySet<string>;
 }) {
   const workspaces = useWorkspaces({
     where: (item) =>
       item.pinnedAt === null &&
       item.project === null &&
-      !completed.has(item.ref.key) &&
       matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces(preferences.sort),
   });
@@ -1437,14 +1516,20 @@ function ChatGroup({
       theme={view.theme}
       metrics={metrics}
       icon={<Icon name="Folder" size={16} color={view.theme.colors.foregroundMuted} />}
-      trailing={(hovered) => (
-        <ChatNewWorkspaceButton
-          hostId={hostId}
-          view={view}
-          metrics={metrics}
-          visible={hovered}
-        />
-      )}
+      trailing={
+        // Phones cannot preselect "No project" through Paseo's link router, so the button is
+        // desktop/web only.
+        Platform.OS === "web"
+          ? (hovered) => (
+              <ChatNewWorkspaceButton
+                hostId={hostId}
+                view={view}
+                metrics={metrics}
+                visible={hovered || metrics.compact}
+              />
+            )
+          : undefined
+      }
     >
       <GroupRows items={workspaces} view={view} metrics={metrics} />
     </GroupBlock>
@@ -1455,13 +1540,11 @@ function ProjectGroups({
   view,
   metrics,
   preferences,
-  completed,
   hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
-  completed: ReadonlyMap<string, number>;
   hidden: ReadonlySet<string>;
 }) {
   const projectRefs = useProjects({ orderBy: "displayName" });
@@ -1472,7 +1555,6 @@ function ProjectGroups({
     where: (item) =>
       item.pinnedAt === null &&
       item.project !== null &&
-      !completed.has(item.ref.key) &&
       matchesPreferences(item, preferences, hidden),
     orderBy: compareWorkspaces(preferences.sort),
     groupBy: (item) =>
@@ -1513,7 +1595,7 @@ function ProjectGroups({
                       project={project}
                       view={view}
                       metrics={metrics}
-                      visible={hovered}
+                      visible={hovered || metrics.compact}
                     />
                   )
                 : undefined
@@ -1531,20 +1613,16 @@ function PinnedSection({
   view,
   metrics,
   preferences,
-  completed,
   hidden,
 }: {
   view: PluginSidebarViewProps;
   metrics: SidebarMetrics;
   preferences: UiPreferences;
-  completed: ReadonlyMap<string, number>;
   hidden: ReadonlySet<string>;
 }) {
   const pinned = useWorkspaces({
     where: (item) =>
-      item.pinnedAt !== null &&
-      !completed.has(item.ref.key) &&
-      matchesPreferences(item, preferences, hidden),
+      item.pinnedAt !== null && matchesPreferences(item, preferences, hidden),
     orderBy: (a, b) => timestamp(b.pinnedAt) - timestamp(a.pinnedAt),
   });
   if (pinned.length === 0) return null;
@@ -1660,10 +1738,10 @@ function SelectionBar({
         alignItems: "center",
         gap: 6,
         paddingHorizontal: 10,
-        paddingVertical: 8,
+        paddingVertical: metrics.compact ? 10 : 8,
+        marginBottom: metrics.compact ? COMPACT_BOTTOM_OVERHANG : 0,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
-        backgroundColor: sidebarBackground(theme),
       }}
     >
       <Text
@@ -1679,7 +1757,7 @@ function SelectionBar({
         onPress={archiveSelected}
         style={{
           paddingHorizontal: 10,
-          paddingVertical: 4,
+          paddingVertical: metrics.compact ? 8 : 4,
           borderRadius: 6,
           backgroundColor: theme.colors.accent,
           opacity: archiving || count === 0 ? 0.5 : 1,
@@ -1696,7 +1774,7 @@ function SelectionBar({
         onPress={selection.exit}
         style={{
           paddingHorizontal: 10,
-          paddingVertical: 4,
+          paddingVertical: metrics.compact ? 8 : 4,
           borderRadius: 6,
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -1712,9 +1790,9 @@ function SelectionBar({
 function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
   const settings = useSettings(uiPreferences);
   const preferences = settings.status === "ready" ? settings.values : defaultUiPreferences;
-  const metrics = sidebarMetrics(view.theme);
+  const compact = view.layout.compact;
+  const metrics = sidebarMetrics(view.theme, compact);
   const selection = useWorkspaceSelection();
-  const completed = useCompletedUnviewed(view.active.workspace?.key ?? null);
   const hidden = useArchivedConversationKeys();
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   useEffect(() => {
@@ -1722,12 +1800,22 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
     return subscribeEscapeKey(() => selection.exit());
   }, [selection.state.active, selection.exit]);
   return (
-    <RowMenuLayerContext.Provider value={{ openKey: openMenuKey, setOpenKey: setOpenMenuKey }}>
-      <View style={{ flex: 1, backgroundColor: sidebarBackground(view.theme) }}>
+    <RowMenuLayerContext.Provider
+      value={{ openKey: openMenuKey, setOpenKey: setOpenMenuKey, compact }}
+    >
+      <View style={{ flex: 1 }}>
         <ScrollView
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 8, paddingBottom: 16 }}
+          contentContainerStyle={{
+            flexGrow: 1,
+            paddingHorizontal: 8,
+            paddingBottom: compact
+              ? selection.state.active
+                ? 16
+                : COMPACT_LIST_BOTTOM_PADDING
+              : 16,
+          }}
         >
           {preferences.grouping === "project" ? (
             <>
@@ -1735,28 +1823,18 @@ function WorkspaceTreeContent({ view }: { view: PluginSidebarViewProps }) {
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
-                completed={completed}
-                hidden={hidden}
-              />
-              <CompletedSection
-                view={view}
-                metrics={metrics}
-                preferences={preferences}
-                completed={completed}
                 hidden={hidden}
               />
               <PinnedSection
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
-                completed={completed}
                 hidden={hidden}
               />
               <ProjectGroups
                 view={view}
                 metrics={metrics}
                 preferences={preferences}
-                completed={completed}
                 hidden={hidden}
               />
             </>
