@@ -79,6 +79,9 @@ type ComputedStyle = {
   borderTopColor?: string;
   visibility?: string;
   display?: string;
+  paddingLeft?: string;
+  paddingRight?: string;
+  maxWidth?: string;
 };
 
 type DomResizeObserver = {
@@ -1023,6 +1026,119 @@ function findChatWindowRoot(scroll: DomElement): DomElement | null {
   return null;
 }
 
+/** Narrowest the overview column shrinks to before it hides on a narrow chat window. */
+const OVERLAY_COLUMN_MIN_WIDTH = 240;
+/** Widest the overview column grows to. */
+const OVERLAY_COLUMN_MAX_WIDTH = 340;
+/** Gap between the overview column and the chat window's right edge. */
+const OVERLAY_COLUMN_RIGHT_MARGIN = 8;
+/** Chat content width kept free beside the overview column before it starts to shrink. */
+const OVERLAY_MIN_CHAT_CONTENT_WIDTH = 280;
+
+interface ChatColumnMetrics {
+  /** Left gutter of the chat column lane, including the chat outline rail inset when active. */
+  paddingLeft: number;
+  /** Right gutter of the lane when the content column is not capped by its max width. */
+  baseGutter: number;
+  /** Max width of the centered chat content column; Infinity when the content fills the lane. */
+  maxContentWidth: number;
+}
+
+function parsePx(value: string | undefined): number | null {
+  if (!value) return null;
+  const match = /^(-?[0-9]+(?:\.[0-9]+)?)px$/.exec(value.trim());
+  if (!match) return null;
+  const parsed = Number.parseFloat(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** The composer input box, or the read-only composer text when the chat cannot be edited. */
+function findComposerAnchor(root: DomElement): DomElement | null {
+  const box = findComposerBox(root);
+  if (box) return box;
+  return root.querySelector('[data-testid="composer-readonly-content"]');
+}
+
+/** The padded chat column lane that wraps the composer (the outline rail lane when present). */
+function findChatColumnLane(root: DomElement, anchor: DomElement | null): DomElement | null {
+  if (!anchor) return null;
+  const getStyle = getComputedStyleFn();
+  let node: DomElement | null = anchor.parentElement;
+  let padded: DomElement | null = null;
+  while (node && node !== root) {
+    if ((node.getAttribute?.("data-chat-rail-lane") ?? "") === "true") return node;
+    if (!padded && getStyle) {
+      const style = getStyle(node);
+      if ((parsePx(style.paddingLeft) ?? 0) > 0 || (parsePx(style.paddingRight) ?? 0) > 0) {
+        padded = node;
+      }
+    }
+    node = node.parentElement;
+  }
+  return padded;
+}
+
+/**
+ * Desktop/web only: measure the chat column lane's gutters from the rendered DOM. Paseo pads the
+ * lane asymmetrically while the chat outline rail is active (the left gutter also holds the rail
+ * inset), and its right gutter is a clamp between the base gutter and the left gutter depending on
+ * the content max width. Collapsing the lane for a synchronous style read exposes the clamp's
+ * lower bound (the base gutter); the collapsed style is restored before the browser paints.
+ */
+function measureChatColumnMetrics(root: DomElement): ChatColumnMetrics | null {
+  const getStyle = getComputedStyleFn();
+  if (!getStyle) return null;
+  const anchor = findComposerAnchor(root);
+  const lane = findChatColumnLane(root, anchor);
+  if (!lane) return null;
+  const rootWidth = root.getBoundingClientRect().width;
+  if (rootWidth <= 0) return null;
+  const previousBoxSizing = root.style.boxSizing;
+  const previousPaddingRight = root.style.paddingRight;
+  root.style.boxSizing = "border-box";
+  root.style.paddingRight = `${Math.ceil(rootWidth)}px`;
+  const collapsed = getStyle(lane);
+  const paddingLeft = parsePx(collapsed.paddingLeft);
+  const baseGutter = parsePx(collapsed.paddingRight);
+  root.style.boxSizing = previousBoxSizing;
+  root.style.paddingRight = previousPaddingRight;
+  if (paddingLeft === null || baseGutter === null) return null;
+  let maxContentWidth = Number.POSITIVE_INFINITY;
+  let node: DomElement | null = anchor?.parentElement ?? null;
+  while (node && node !== lane && node !== root) {
+    const maxWidth = parsePx(getStyle(node).maxWidth);
+    if (maxWidth !== null) {
+      maxContentWidth = maxWidth;
+      break;
+    }
+    node = node.parentElement;
+  }
+  return { paddingLeft, baseGutter, maxContentWidth };
+}
+
+/**
+ * Desktop/web only: right-hand space to reserve on the conversation window so the chat column sits
+ * centered between the left sidebar and the overview column, with equal gaps on both sides. When
+ * the lane can center a width-capped content column with symmetric gutters the column inset is
+ * enough; otherwise the reserve also compensates for the lane's extra left gutter (outline rail).
+ */
+function computeOverlayReserve(
+  rootWidth: number,
+  columnWidth: number,
+  metrics: ChatColumnMetrics | null,
+): number {
+  const columnInset = columnWidth + OVERLAY_COLUMN_RIGHT_MARGIN;
+  if (!metrics) return columnInset + 8;
+  const { paddingLeft, baseGutter, maxContentWidth } = metrics;
+  if (
+    Number.isFinite(maxContentWidth) &&
+    rootWidth - columnInset >= 2 * paddingLeft + maxContentWidth
+  ) {
+    return columnInset;
+  }
+  return columnInset + Math.max(0, paddingLeft - baseGutter);
+}
+
 let shiftedRoot: DomElement | null = null;
 let previousPaddingRight = "";
 let previousBoxSizing = "";
@@ -1068,8 +1184,15 @@ export function measureChatOverlayRect(): OverlayRect | null {
   const rootRect = root.getBoundingClientRect();
   const scrollRect = container.getBoundingClientRect();
   if (rootRect.width <= 0 || scrollRect.height <= 0) return null;
-  const width = Math.max(240, Math.min(340, rootRect.width - 24));
-  const reserve = width + 16;
+  const metrics = measureChatColumnMetrics(root);
+  // Keep the chat content usable beside the column: shrink the column on narrow chat windows and
+  // hide it when even the narrowest column would leave too little room for the chat.
+  const paddingLeft = metrics?.paddingLeft ?? 0;
+  const fitWidth =
+    rootRect.width - OVERLAY_COLUMN_RIGHT_MARGIN - 2 * paddingLeft - OVERLAY_MIN_CHAT_CONTENT_WIDTH;
+  const width = Math.min(OVERLAY_COLUMN_MAX_WIDTH, rootRect.width - 24, fitWidth);
+  if (width < OVERLAY_COLUMN_MIN_WIDTH) return null;
+  const reserve = computeOverlayReserve(rootRect.width, width, metrics);
   const top = scrollRect.top + 8;
   const composerBox = findComposerBox(root);
   const bottomLimit = composerBox
@@ -1080,7 +1203,7 @@ export function measureChatOverlayRect(): OverlayRect | null {
   const windowBottom = win ? win.innerHeight : rootRect.bottom;
   const fullHeight = Math.max(height, windowBottom - top - 8);
   return {
-    left: Math.round(rootRect.right - width - 8),
+    left: Math.round(rootRect.right - width - OVERLAY_COLUMN_RIGHT_MARGIN),
     top: Math.round(top),
     width: Math.round(width),
     height: Math.round(height),
@@ -1089,7 +1212,7 @@ export function measureChatOverlayRect(): OverlayRect | null {
   };
 }
 
-/** Desktop/web only: fires when the chat area resizes (window, sidebar, Explorer). */
+/** Desktop/web only: fires when the chat area resizes (window, sidebar, Explorer, outline). */
 export function subscribeChatLayout(listener: () => void): () => void {
   if (Platform.OS !== "web") return () => {};
   const win = getWindow();
@@ -1097,14 +1220,24 @@ export function subscribeChatLayout(listener: () => void): () => void {
   win?.addEventListener("resize", listener);
   const container = doc ? visibleChatContainer(doc) : null;
   const ResizeObserverCtor = getResizeObserver();
-  let observer: DomResizeObserver | null = null;
+  const observers: DomResizeObserver[] = [];
   if (container && ResizeObserverCtor) {
-    observer = new ResizeObserverCtor(listener);
+    const observer = new ResizeObserverCtor(listener);
     observer.observe(container);
+    observers.push(observer);
+    // The composer box resizes when the chat outline rail or the content width setting changes,
+    // so the reserved space follows those changes without a window resize.
+    const root = findChatWindowRoot(container) ?? container.parentElement ?? container;
+    const composerBox = findComposerBox(root);
+    if (composerBox && composerBox !== container) {
+      const composerObserver = new ResizeObserverCtor(listener);
+      composerObserver.observe(composerBox);
+      observers.push(composerObserver);
+    }
   }
   return () => {
     win?.removeEventListener("resize", listener);
-    observer?.disconnect();
+    for (const observer of observers) observer.disconnect();
   };
 }
 
